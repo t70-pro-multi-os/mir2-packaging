@@ -1,0 +1,258 @@
+From 767c8238ca68ed26bc10ae68b7f76827b6cd7faf Mon Sep 17 00:00:00 2001
+From: TheKit <thekit@disroot.org>
+Date: Sun, 29 Nov 2026 08:13:04 +0200
+Subject: [PATCH] Notify clipboard observers when a source is asked to send
+
+A shell that suspends unfocused clients must wake the owner of the
+selection so it can serve a paste. Tell clipboard observers which client
+was asked, and expose this through miroil.
+---
+ include/miroil/miroil/mir_server_hooks.h      |  7 +++++-
+ src/include/server/mir/scene/clipboard.h      |  7 ++++++
+ src/include/server/mir/server.h               |  4 +++
+ src/miroil/mir_server_hooks.cpp               | 25 +++++++++++++++++++
+ src/miroil/symbols.map                        |  1 +
+ .../frontend_wayland/wl_data_source.cpp       |  8 +++++-
+ src/server/scene/basic_clipboard.h            |  9 +++++++
+ src/server/server.cpp                         |  1 +
+ src/server/symbols.map                        |  1 +
+ 9 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/include/miroil/miroil/mir_server_hooks.h b/include/miroil/miroil/mir_server_hooks.h
+index 1a202cf..03d9be3 100644
+--- a/include/miroil/miroil/mir_server_hooks.h
++++ b/include/miroil/miroil/mir_server_hooks.h
+@@ -23,13 +23,15 @@
+ #include <memory>
+ 
+ namespace mir { class Server; }
+-namespace mir { namespace scene { class PromptSessionManager; }}
++namespace mir { namespace scene { class PromptSessionManager; class Session; }}
+ namespace mir { namespace graphics { class Display; class CursorImage; }}
+ namespace mir { namespace shell { class DisplayConfigurationController; } }
+ 
+ namespace miroil
+ {
+ using CreateNamedCursor = std::function<std::shared_ptr< mir::graphics::CursorImage>(std::string const& name)>;
++#define MIROIL_HAS_CLIPBOARD_SEND_HANDLER 1
++using ClipboardSendHandler = std::function<void(std::shared_ptr<mir::scene::Session> const& owner)>;
+ 
+ class MirServerHooks
+ {
+@@ -46,6 +48,9 @@ public:
+     void create_input_device_observer(std::shared_ptr<InputDeviceObserver> & observer);
+     void create_prompt_session_listener(std::shared_ptr<PromptSessionListener> listener);
+ 
++    /// Called on the Wayland thread when a client is asked for clipboard data
++    void set_clipboard_send_handler(ClipboardSendHandler handler);
++
+ private:
+     struct Self;
+     std::shared_ptr<Self> self;
+diff --git a/src/include/server/mir/scene/clipboard.h b/src/include/server/mir/scene/clipboard.h
+index d3a9555..48dd13b 100644
+--- a/src/include/server/mir/scene/clipboard.h
++++ b/src/include/server/mir/scene/clipboard.h
+@@ -28,6 +28,7 @@ namespace mir
+ {
+ namespace scene
+ {
++class Session;
+ 
+ /// Allows the frontend to listen for changes in the clipboard state
+ class ClipboardObserver
+@@ -44,6 +45,9 @@ public:
+     virtual void drag_n_drop_source_cleared(std::shared_ptr<DataExchangeSource> const& source) = 0;
+     virtual void end_of_dnd_gesture() = 0;
+ 
++    /// \a owner was asked to send data from its source
++    virtual void send_requested(std::shared_ptr<Session> const& /*owner*/) {}
++
+ private:
+     ClipboardObserver(ClipboardObserver const&) = delete;
+     ClipboardObserver& operator=(ClipboardObserver const&) = delete;
+@@ -77,6 +81,9 @@ public:
+     virtual void clear_drag_n_drop_source(std::shared_ptr<DataExchangeSource> const& source) = 0;
+     /// Notifies the end of a dnd gesture
+     virtual void end_of_dnd_gesture() = 0;
++
++    /// Notifies observers that \a owner was asked to send data from its source
++    virtual void notify_send_requested(std::shared_ptr<Session> const& owner) = 0;
+ };
+ }
+ }
+diff --git a/src/include/server/mir/server.h b/src/include/server/mir/server.h
+index 3289d8c..c045581 100644
+--- a/src/include/server/mir/server.h
++++ b/src/include/server/mir/server.h
+@@ -66,6 +66,7 @@ class PromptSessionManager;
+ class SessionListener;
+ class SessionCoordinator;
+ class SurfaceFactory;
++class Clipboard;
+ class Session;
+ class SessionLock;
+ class SceneReport;
+@@ -407,6 +408,9 @@ public:
+     /// \return the session authorizer.
+     auto the_session_authorizer() const -> std::shared_ptr<frontend::SessionAuthorizer>;
+ 
++    /// \return the clipboard used for copy and paste.
++    auto the_main_clipboard() const -> std::shared_ptr<scene::Clipboard>;
++
+     /// \return the session coordinator.
+     auto the_session_coordinator() const -> std::shared_ptr<scene::SessionCoordinator>;
+ 
+diff --git a/src/miroil/mir_server_hooks.cpp b/src/miroil/mir_server_hooks.cpp
+index abe1cdb..ad1ad4c 100644
+--- a/src/miroil/mir_server_hooks.cpp
++++ b/src/miroil/mir_server_hooks.cpp
+@@ -21,6 +21,7 @@
+ // mir
+ #include <mir/server.h>
+ #include <mir/graphics/cursor.h>
++#include <mir/scene/clipboard.h>
+ #include <mir/scene/prompt_session_listener.h>
+ #include <mir/input/input_device_hub.h>
+ #include <mir/input/input_device_observer.h>
+@@ -67,6 +68,21 @@ private:
+     std::shared_ptr<miroil::InputDeviceObserver> observer;
+ };
+ 
++struct ClipboardSendObserver : ms::ClipboardObserver
++{
++    ClipboardSendObserver(miroil::ClipboardSendHandler handler) : handler{std::move(handler)} {}
++
++    void paste_source_set(std::shared_ptr<ms::DataExchangeSource> const&) override {}
++    void drag_n_drop_source_set(std::shared_ptr<ms::DataExchangeSource> const&) override {}
++    void drag_n_drop_source_cleared(std::shared_ptr<ms::DataExchangeSource> const&) override {}
++    void end_of_dnd_gesture() override {}
++
++    void send_requested(std::shared_ptr<ms::Session> const& owner) override { handler(owner); }
++
++private:
++    miroil::ClipboardSendHandler const handler;
++};
++
+ struct HiddenCursorWrapper : mg::Cursor
+ {
+     HiddenCursorWrapper(std::shared_ptr<mg::Cursor> const& wrapped) :
+@@ -119,6 +135,7 @@ struct miroil::MirServerHooks::Self
+     std::weak_ptr<mir::scene::PromptSessionManager> mir_prompt_session_manager;
+     std::weak_ptr<mir::input::InputDeviceHub> input_device_hub;
+     CreateNamedCursor create_cursor;
++    std::shared_ptr<ClipboardSendObserver> clipboard_send_observer;
+ };
+ 
+ miroil::MirServerHooks::MirServerHooks() :
+@@ -153,6 +170,9 @@ void miroil::MirServerHooks::operator()(mir::Server& server)
+             self->mir_display_configuration_controller = server.the_display_configuration_controller();
+             self->mir_prompt_session_manager = server.the_prompt_session_manager();
+             self->input_device_hub = server.the_input_device_hub();
++
++            if (self->clipboard_send_observer)
++                server.the_main_clipboard()->register_interest(self->clipboard_send_observer);
+         });
+ }
+ 
+@@ -254,3 +274,8 @@ void MirInputDeviceObserverImpl::device_removed(const std::shared_ptr<mir::input
+         observer->device_removed(miroil::InputDevice(device));
+     }
+ }
++
++void miroil::MirServerHooks::set_clipboard_send_handler(ClipboardSendHandler handler)
++{
++    self->clipboard_send_observer = std::make_shared<ClipboardSendObserver>(std::move(handler));
++}
+diff --git a/src/miroil/symbols.map b/src/miroil/symbols.map
+index 209ef68..7d0363a 100644
+--- a/src/miroil/symbols.map
++++ b/src/miroil/symbols.map
+@@ -44,6 +44,7 @@ global:
+     miroil::MirServerHooks::create_named_cursor*;
+     miroil::MirServerHooks::create_prompt_session_listener*;
+     miroil::MirServerHooks::operator*;
++    miroil::MirServerHooks::set_clipboard_send_handler*;
+     miroil::MirServerHooks::the_display_configuration_controller*;
+     miroil::MirServerHooks::the_mir_display*;
+     miroil::MirServerHooks::the_prompt_session_listener*;
+diff --git a/src/server/frontend_wayland/wl_data_source.cpp b/src/server/frontend_wayland/wl_data_source.cpp
+index c071e97..9417129 100644
+--- a/src/server/frontend_wayland/wl_data_source.cpp
++++ b/src/server/frontend_wayland/wl_data_source.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <mir/executor.h>
+ #include <mir/scene/clipboard.h>
++#include <mir/wayland/client.h>
+ #include <mir/wayland/weak.h>
+ #include <mir/wayland/protocol_error.h>
+ 
+@@ -92,7 +93,12 @@ public:
+             {
+                 if (wl_data_source)
+                 {
+-                    wl_data_source.value().send_send_event(mime_type, target_fd);
++                    auto& source = wl_data_source.value();
++                    if (auto const session = source.client->client_session())
++                    {
++                        source.clipboard.notify_send_requested(session);
++                    }
++                    source.send_send_event(mime_type, target_fd);
+                 }
+             });
+     }
+diff --git a/src/server/scene/basic_clipboard.h b/src/server/scene/basic_clipboard.h
+index 6dfe6e7..19eacc3 100644
+--- a/src/server/scene/basic_clipboard.h
++++ b/src/server/scene/basic_clipboard.h
+@@ -53,6 +53,11 @@ public:
+     {
+         for_each_observer(&ClipboardObserver::end_of_dnd_gesture);
+     }
++
++    void send_requested(std::shared_ptr<Session> const& owner) override
++    {
++        for_each_observer(&ClipboardObserver::send_requested, owner);
++    }
+ };
+ 
+ /// Interface for the global object that manages data transfers between clients (such as copy-paste)
+@@ -68,6 +73,10 @@ public:
+ 
+     void clear_drag_n_drop_source(std::shared_ptr<DataExchangeSource> const& source) override;
+     void end_of_dnd_gesture() override;
++    void notify_send_requested(std::shared_ptr<Session> const& owner) override
++    {
++        multiplexer.send_requested(owner);
++    }
+ 
+     /// Implement ObserverRegistrar<ClipboardObserver>
+     /// @{
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index e8a63b1..6467325 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -115,6 +115,7 @@ struct TemporaryCompositeEventFilter : public mi::CompositeEventFilter
+     MACRO(the_rendering_platforms)  \
+     MACRO(the_input_targeter)  \
+     MACRO(the_logger)\
++    MACRO(the_main_clipboard)\
+     MACRO(the_main_loop)\
+     MACRO(the_output_filter)\
+     MACRO(the_prompt_session_listener)\
+diff --git a/src/server/symbols.map b/src/server/symbols.map
+index f3295fb..04d2550 100644
+--- a/src/server/symbols.map
++++ b/src/server/symbols.map
+@@ -217,6 +217,7 @@ global:
+     mir::Server::the_input_device_registry*;
+     mir::Server::the_input_targeter*;
+     mir::Server::the_logger*;
++    mir::Server::the_main_clipboard*;
+     mir::Server::the_main_loop*;
+     mir::Server::the_output_filter*;
+     mir::Server::the_persistent_surface_store*;
+-- 
+2.53.0
+
