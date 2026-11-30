@@ -15,3 +15,5 @@
 2013_clipboard_send_notify.patch
 3001_input-method-v1-context-lifetime.patch
 3002_input-method-v2-grab-own-virtual-keyboard.patch
+4001_client-buffer-passthrough-wayland-buffers.patch
+4002_wayland-pass-client-buffers-through-as-subsurfaces.patch
