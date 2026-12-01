@@ -759,7 +759,7 @@ Last-Update: 2026-12-02
      std::vector<uint32_t> const& formats,
      Converted& result) -> Outcome
  {
-@@ -143,9 +161,16 @@ auto mga::ProtectedBufferConverter::convert(
+@@ -143,9 +161,19 @@ auto mga::ProtectedBufferConverter::convert(
          request.source.offsets[i] = source.planes[i].offset;
          request.source.strides[i] = source.planes[i].stride;
      }
@@ -768,10 +768,13 @@ Last-Update: 2026-12-02
 -    request.rotation = 0;
 +    request.is_protected = is_protected ? 1 : 0;
 +    auto const fixed = [](double value) { return static_cast<uint32_t>((value > 0 ? value : 0) * 65536.0 + 0.5); };
-+    request.crop_x = fixed(placement.source.top_left.x.as_value());
-+    request.crop_y = fixed(placement.source.top_left.y.as_value());
-+    request.crop_w = fixed(placement.source.size.width.as_value());
-+    request.crop_h = fixed(placement.source.size.height.as_value());
++    // The edges are rounded, not the sizes: the part never ends past the buffer's edge
++    auto const left = placement.source.top_left.x.as_value();
++    auto const top = placement.source.top_left.y.as_value();
++    request.crop_x = fixed(left);
++    request.crop_y = fixed(top);
++    request.crop_w = fixed(left + placement.source.size.width.as_value()) - request.crop_x;
++    request.crop_h = fixed(top + placement.source.size.height.as_value()) - request.crop_y;
 +    request.mirrored = placement.mirrored ? 1 : 0;
 +    request.rotation = static_cast<uint32_t>(placement.rotation);
 +    request.width = placement.destination.size.width.as_uint32_t();
@@ -779,7 +782,7 @@ Last-Update: 2026-12-02
      request.num_formats = static_cast<uint32_t>(formats.size());
      request.formats = formats.data();
  
-@@ -191,6 +216,8 @@ auto mga::ProtectedBufferConverter::convert(
+@@ -191,6 +219,8 @@ auto mga::ProtectedBufferConverter::convert(
      description.format = converted.buffer.format;
      description.modifier = converted.buffer.modifier;
      description.y_inverted = false;
@@ -894,7 +897,7 @@ Last-Update: 2026-12-02
      auto const left = std::max<int64_t>(pos_x, 0);
      auto const top = std::max<int64_t>(pos_y, 0);
      auto const right = std::min<int64_t>(pos_x + pos_w, output_size.width.as_int());
-@@ -103,20 +133,93 @@ auto mga::underlay_geometry(geom::Size buffer_size, geom::Rectangle const& posit
+@@ -103,20 +133,99 @@ auto mga::underlay_geometry(geom::Size buffer_size, geom::Rectangle const& posit
          return std::nullopt;
      }
  
@@ -956,7 +959,13 @@ Last-Update: 2026-12-02
 +        return std::nullopt;
 +    }
 +
++    /* The edges are rounded, not the sizes: the far edge of a part that ends
++     * at the buffer's edge must not come out past it (the kernel refuses a
++     * source rectangle that is not inside the framebuffer).
++     */
 +    auto const fixed = [](double value) { return static_cast<uint32_t>(std::max(value, 0.0) * 65536.0 + 0.5); };
++    auto const left = placement.source.top_left.x.as_value();
++    auto const top = placement.source.top_left.y.as_value();
 +
      Underlay result{};
 -    result.src_x = static_cast<uint32_t>(((left - pos_x) * buffer_w << 16) / pos_w);
@@ -967,10 +976,10 @@ Last-Update: 2026-12-02
 -    result.crtc_y = static_cast<int32_t>(top);
 -    result.crtc_w = static_cast<uint32_t>(right - left);
 -    result.crtc_h = static_cast<uint32_t>(bottom - top);
-+    result.src_x = fixed(placement.source.top_left.x.as_value());
-+    result.src_y = fixed(placement.source.top_left.y.as_value());
-+    result.src_w = fixed(placement.source.size.width.as_value());
-+    result.src_h = fixed(placement.source.size.height.as_value());
++    result.src_x = fixed(left);
++    result.src_y = fixed(top);
++    result.src_w = fixed(left + placement.source.size.width.as_value()) - result.src_x;
++    result.src_h = fixed(top + placement.source.size.height.as_value()) - result.src_y;
 +    result.crtc_x = placement.destination.top_left.x.as_int();
 +    result.crtc_y = placement.destination.top_left.y.as_int();
 +    result.crtc_w = placement.destination.size.width.as_uint32_t();
@@ -1884,9 +1893,30 @@ Last-Update: 2026-12-02
              Eq(mga::ProtectedBufferConverter::Outcome::converted));
          hold = converted.hold;
      }
+@@ -234,3 +282,20 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
+     EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
+     EXPECT_TRUE(module.destroyed);
+ }
++
++TEST_F(ProtectedBufferConverter, the_part_asked_for_never_ends_past_the_buffers_edge)
++{
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    mga::ProtectedBufferConverter::Converted converted;
++    // Two thirds of the buffer, from a third in: neither edge nor size is a whole number of 65536ths
++    auto const placement =
++        mga::place_underlay({1920, 1088}, {{-100, -100}, {300, 300}}, {}, false, 0, {2000, 1200});
++    ASSERT_TRUE(placement.has_value());
++
++    ASSERT_THAT(
++        converter->convert(source, true, *placement, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++
++    EXPECT_THAT(uint64_t{module.request.crop_x} + module.request.crop_w, Eq(uint64_t{1920} << 16));
++    EXPECT_THAT(uint64_t{module.request.crop_y} + module.request.crop_h, Eq(uint64_t{1088} << 16));
++}
 --- a/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
 +++ b/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
-@@ -202,3 +202,158 @@ TEST(UnderlayGeometry, nothing_for_an_empty_buffer_or_place)
+@@ -202,3 +202,172 @@ TEST(UnderlayGeometry, nothing_for_an_empty_buffer_or_place)
      EXPECT_FALSE(mga::underlay_geometry({0, 720}, {{0, 0}, {1280, 720}}, {2000, 1200}).has_value());
      EXPECT_FALSE(mga::underlay_geometry({1280, 720}, {{0, 0}, {0, 720}}, {2000, 1200}).has_value());
  }
@@ -2044,4 +2074,18 @@ Last-Update: 2026-12-02
 +    EXPECT_THAT(underlay.crtc_y, Eq(820));
 +    EXPECT_THAT(underlay.crtc_w, Eq(720u));
 +    EXPECT_THAT(underlay.crtc_h, Eq(1180u));
++}
++
++TEST(UnderlayPlacement, a_part_that_ends_at_the_buffers_edge_ends_there_in_fixed_point_too)
++{
++    // Thirds: neither the left edge nor the width is a whole number of 65536ths
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{-100, -100}, {300, 300}}, {}, false, 0, {2000, 1200});
++    ASSERT_TRUE(placement.has_value());
++
++    auto const underlay = mga::underlay_for(*placement);
++
++    ASSERT_TRUE(underlay.has_value());
++    EXPECT_THAT(uint64_t{underlay->src_x} + underlay->src_w, Eq(uint64_t{1280} << 16));
++    EXPECT_THAT(uint64_t{underlay->src_y} + underlay->src_h, Eq(uint64_t{720} << 16));
 +}
