@@ -1,0 +1,904 @@
+Description: linux-dmabuf: protected dma-bufs get no EGL image and can be passed through
+ A dma-buf of a secure heap (a secure video decoder's output, Widevine L1)
+ may be read by neither the CPU nor the GPU. linux-dmabuf has no word for
+ that, but the kernel names the exporter of every dma-buf ("exp_name" in
+ /proc/self/fdinfo/<fd>; for a dma-heap, the heap's name), so Mir asks it:
+ .
+  - mir::graphics::is_protected_dmabuf() and friends (dmabuf_protection.h): a
+    small table of secure heaps' names (MediaTek's mtk_svp_region*,
+    mtk_prot_region*, mtk_wfd_region*, the page based ones, mtk_sec*, the
+    upstream restricted_ heaps), plus MIR_PROTECTED_DMABUF_EXPORTERS for
+    trying the path with ordinary buffers;
+  - zwp_linux_buffer_params_v1.create/create_immed: a buffer with a protected
+    plane is not checked against the formats EGL imports and is not imported
+    (the import would fail, or worse, and the client would be dropped);
+  - its mg::Buffer has no EGL image: sampled it is a black texel, read back it
+    is black pixels, and its memory is never mapped. It is not a DMABufBuffer,
+    so the GBM import of the bypass path and the cross-GPU copy never see it;
+  - it implements ClientBufferPassthrough (patch 4001), which gains
+    dmabuf_description(): the planes' fds, offsets and strides, the DRM format
+    and modifier, for a display that shows it on a hardware plane. The new
+    virtual function is the last one and has a default, so users built
+    against 4001's header (qtmir) keep working.
+ .
+ The nested Wayland output (4002) refuses buffers that are dma-bufs: it has
+ only android_wlegl for gralloc handles.
+ .
+ Buffers of any other exporter are handled exactly as before.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- a/include/platform/mir/graphics/client_buffer_passthrough.h
++++ b/include/platform/mir/graphics/client_buffer_passthrough.h
+@@ -44,7 +44,8 @@ auto client_buffer_passthrough_enabled() -> bool;
+ 
+ /**
+  * A client's buffer that can be handed on as it is: an android_wlegl buffer
+- * (libhybris), by its gralloc handle. Find it with
++ * (libhybris), by its gralloc handle, or a protected linux-dmabuf buffer, by
++ * its dma-bufs (dmabuf_description()). Find it with
+  * dynamic_cast<ClientBufferPassthrough*>(buffer.native_buffer_base()).
+  */
+ class ClientBufferPassthrough
+@@ -62,16 +63,53 @@ public:
+         std::vector<int> ints;
+     };
+ 
++    /**
++     * A buffer that is dma-bufs and not a gralloc handle: what KMS needs to
++     * make a framebuffer of it. The fds stay owned by the buffer.
++     */
++    struct DmabufDescription
++    {
++        struct Plane
++        {
++            int fd;
++            uint32_t offset;
++            uint32_t stride;
++        };
++
++        uint32_t width;
++        uint32_t height;
++        /* DRM_FORMAT_* */
++        uint32_t format;
++        /* DRM_FORMAT_MOD_INVALID (0x00ffffffffffffff) when the client named none */
++        uint64_t modifier;
++        /* The first row is the bottom one (zwp_linux_buffer_params_v1's y_invert) */
++        bool y_inverted;
++        std::vector<Plane> planes;
++    };
++
+     virtual ~ClientBufferPassthrough() = default;
+ 
+     /** Whether this buffer can be handed on (pass-through on, and libhybris gave its handle). */
+     virtual auto can_pass_through() const -> bool = 0;
+     /** Only when can_pass_through(). */
+     virtual auto description() const -> Description const& = 0;
+-    /** Protected content (GRALLOC_USAGE_PROTECTED): the GPU must not read it. */
++    /** Protected content (GRALLOC_USAGE_PROTECTED, or memory of a secure
++     *  dma-heap, see dmabuf_protection.h): the GPU must not read it. */
+     virtual auto is_protected() const -> bool = 0;
+     /** Shown by other means than sampling it: the client may draw its next frame. */
+     virtual void consumed() = 0;
++    /**
++     * Its dma-bufs when it is a linux-dmabuf buffer, else nullptr (and then
++     * description() says what it is). A sink for gralloc handles cannot show
++     * a buffer that has this, and the other way round.
++     *
++     * The last virtual function, added after the ones above: users built
++     * against the header without it keep working.
++     */
++    virtual auto dmabuf_description() const -> DmabufDescription const*
++    {
++        return nullptr;
++    }
+ 
+ protected:
+     ClientBufferPassthrough() = default;
+@@ -80,9 +118,11 @@ protected:
+ };
+ 
+ /**
+- * A DisplaySink of a nested display that can show client buffers on
+- * subsurfaces of its own host surface, below its own content: what the
+- * shell renders must leave those areas transparent. Acquire it with
++ * A DisplaySink that can show client buffers below its own content: what the
++ * shell renders must leave those areas transparent (premultiplied alpha, and
++ * nothing blended over them). A nested display shows them on subsurfaces of
++ * its own host surface (gralloc handles), a KMS display on the hardware plane
++ * under the one its own content is on (dma-bufs). Acquire it with
+  * DisplaySink::acquire_compatible_allocator<ClientBufferPassthroughSink>().
+  */
+ class ClientBufferPassthroughSink : public DisplayAllocator
+--- /dev/null
++++ b/include/platform/mir/graphics/dmabuf_protection.h
+@@ -0,0 +1,59 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_GRAPHICS_DMABUF_PROTECTION_H_
++#define MIR_GRAPHICS_DMABUF_PROTECTION_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace mir
++{
++namespace graphics
++{
++/**
++ * Protected dma-bufs: memory of a secure heap (a secure video decoder's
++ * output), which neither the CPU nor the GPU may read. linux-dmabuf has no
++ * word for it, but it is a property of the memory, and the kernel names who
++ * exported a dma-buf: "exp_name" in /proc/self/fdinfo/<fd>, which for a
++ * dma-heap is the heap's name.
++ *
++ * Such a buffer must not be given to EGL (the import fails, or worse, and the
++ * client is dropped); it can reach the screen only on a hardware plane (see
++ * ClientBufferPassthroughSink).
++ */
++
++/** The "exp_name" line of a /proc/<pid>/fdinfo/<fd> text; nullopt when it has none (not a dma-buf). */
++auto dmabuf_exporter_name_from_fdinfo(std::string_view fdinfo) -> std::optional<std::string>;
++
++/** The exporter of this dma-buf; nullopt when the fd is not a dma-buf or fdinfo cannot be read. */
++auto dmabuf_exporter_name(int fd) -> std::optional<std::string>;
++
++/**
++ * Whether an exporter of this name gives out protected memory: one of the
++ * known secure heaps' names (a prefix table), or one named in the environment
++ * variable MIR_PROTECTED_DMABUF_EXPORTERS (comma separated prefixes, added to
++ * the table; for trying the hardware plane path with ordinary buffers).
++ */
++auto is_protected_dmabuf_exporter(std::string_view exporter_name) -> bool;
++
++/** is_protected_dmabuf_exporter() of dmabuf_exporter_name(); false when that is unknown. */
++auto is_protected_dmabuf(int fd) -> bool;
++}
++}
++
++#endif /* MIR_GRAPHICS_DMABUF_PROTECTION_H_ */
+--- a/src/platform/graphics/CMakeLists.txt
++++ b/src/platform/graphics/CMakeLists.txt
+@@ -58,6 +58,8 @@ add_library(mirplatformgraphicscommon OBJECT
+   ${PROJECT_SOURCE_DIR}/include/platform/mir/graphics/egl_wayland_allocator.h
+   egl_wayland_allocator.cpp
+   client_buffer_passthrough.cpp
++  ${PROJECT_SOURCE_DIR}/include/platform/mir/graphics/dmabuf_protection.h
++  dmabuf_protection.cpp
+   ${PROJECT_SOURCE_DIR}/include/platform/mir/renderer/sw/pixel_source.h
+   cpu_buffers.cpp
+   egl_logger.cpp
+--- /dev/null
++++ b/src/platform/graphics/dmabuf_protection.cpp
+@@ -0,0 +1,151 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <mir/graphics/dmabuf_protection.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <fcntl.h>
++#include <unistd.h>
++#include <vector>
++
++namespace mg = mir::graphics;
++
++namespace
++{
++/*
++ * Exporters of protected memory, by the beginning of their name.
++ *
++ * MediaTek's secure dma-heaps (drivers/dma-buf/heaps/mtk_sec_heap_main.c)
++ * export under the heap's name, which the device tree gives: on MT6789
++ * mtk_svp_region and mtk_svp_region-aligned (secure video path),
++ * mtk_prot_region(-aligned), mtk_wfd_region(-aligned); other MediaTek
++ * platforms have the page based mtk_svp_page-uncached and the like. The last
++ * one is the upstream kernel's restricted heaps ("restricted_mtk_cm").
++ */
++char const* const protected_exporters[] = {
++    "mtk_svp_region",
++    "mtk_svp_page",
++    "mtk_prot_region",
++    "mtk_prot_page",
++    "mtk_wfd_region",
++    "mtk_wfd_page",
++    "mtk_sec",
++    "restricted_",
++};
++
++auto starts_with(std::string_view name, std::string_view prefix) -> bool
++{
++    return !prefix.empty() && name.substr(0, prefix.size()) == prefix;
++}
++
++/* MIR_PROTECTED_DMABUF_EXPORTERS, read once: the shell's environment does not change. */
++auto extra_exporters() -> std::vector<std::string> const&
++{
++    static std::vector<std::string> const extra =
++        []()
++        {
++            std::vector<std::string> result;
++            if (auto const value = getenv("MIR_PROTECTED_DMABUF_EXPORTERS"))
++            {
++                std::string_view rest{value};
++                while (!rest.empty())
++                {
++                    auto const comma = rest.find(',');
++                    auto item = rest.substr(0, comma);
++                    while (!item.empty() && item.front() == ' ')
++                        item.remove_prefix(1);
++                    while (!item.empty() && item.back() == ' ')
++                        item.remove_suffix(1);
++                    if (!item.empty())
++                        result.emplace_back(item);
++                    if (comma == std::string_view::npos)
++                        break;
++                    rest.remove_prefix(comma + 1);
++                }
++            }
++            return result;
++        }();
++    return extra;
++}
++}
++
++auto mg::dmabuf_exporter_name_from_fdinfo(std::string_view fdinfo) -> std::optional<std::string>
++{
++    constexpr std::string_view key{"exp_name:"};
++
++    while (!fdinfo.empty())
++    {
++        auto const end = fdinfo.find('\n');
++        auto line = fdinfo.substr(0, end);
++        if (starts_with(line, key))
++        {
++            line.remove_prefix(key.size());
++            while (!line.empty() && (line.front() == '\t' || line.front() == ' '))
++                line.remove_prefix(1);
++            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
++                line.remove_suffix(1);
++            return std::string{line};
++        }
++        if (end == std::string_view::npos)
++            break;
++        fdinfo.remove_prefix(end + 1);
++    }
++    return std::nullopt;
++}
++
++auto mg::dmabuf_exporter_name(int fd) -> std::optional<std::string>
++{
++    if (fd < 0)
++        return std::nullopt;
++
++    char path[64];
++    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
++    auto const info_fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (info_fd < 0)
++        return std::nullopt;
++
++    /* A dma-buf's fdinfo is a few short lines; the name is in the first ones. */
++    std::string text;
++    char buffer[1024];
++    ssize_t count;
++    while (text.size() < 16 * sizeof(buffer) && (count = read(info_fd, buffer, sizeof(buffer))) > 0)
++        text.append(buffer, static_cast<size_t>(count));
++    close(info_fd);
++
++    return dmabuf_exporter_name_from_fdinfo(text);
++}
++
++auto mg::is_protected_dmabuf_exporter(std::string_view exporter_name) -> bool
++{
++    for (auto const prefix : protected_exporters)
++    {
++        if (starts_with(exporter_name, prefix))
++            return true;
++    }
++    for (auto const& prefix : extra_exporters())
++    {
++        if (starts_with(exporter_name, prefix))
++            return true;
++    }
++    return false;
++}
++
++auto mg::is_protected_dmabuf(int fd) -> bool
++{
++    auto const name = dmabuf_exporter_name(fd);
++    return name && is_protected_dmabuf_exporter(*name);
++}
+--- a/src/platform/graphics/linux_dmabuf.cpp
++++ b/src/platform/graphics/linux_dmabuf.cpp
+@@ -56,6 +56,9 @@
+ #include <drm_fourcc.h>
+ #include <wayland-server.h>
+ 
++#include <mir/graphics/client_buffer_passthrough.h>
++#include <mir/graphics/dmabuf_protection.h>
++
+ namespace mg = mir::graphics;
+ namespace mgc = mg::common;
+ namespace mw = mir::wayland;
+@@ -565,14 +568,16 @@ public:
+         mg::DRMFormat format,
+         uint32_t flags,
+         uint64_t modifier,
+-        std::vector<PlaneInfo> plane_params)
++        std::vector<PlaneInfo> plane_params,
++        bool is_protected = false)
+             : Buffer(wl_buffer, Version<1>{}),
+               width{width},
+               height{height},
+               format_{format},
+               flags{flags},
+               modifier_{modifier},
+-              planes_{std::move(plane_params)}
++              planes_{std::move(plane_params)},
++              protected_{is_protected}
+     {
+     }
+ 
+@@ -614,12 +619,19 @@ public:
+     {
+         return planes_;
+     }
++
++    /// Memory of a secure heap (see dmabuf_protection.h): never to be given to EGL
++    auto is_protected() const -> bool
++    {
++        return protected_;
++    }
+ private:
+     int32_t const width, height;
+     mg::DRMFormat const format_;
+     uint32_t const flags;
+     std::optional<uint64_t> const modifier_;
+     std::vector<PlaneInfo> const planes_;
++    bool const protected_;
+ };
+ 
+ class LinuxDmaBufParams : public mir::wayland::LinuxBufferParamsV1
+@@ -754,7 +766,24 @@ private:
+         return planes.cbegin() + plane_count;
+     }
+ 
+-    void validate_params(int32_t width, int32_t height, uint32_t format, uint32_t /*flags*/)
++    /**
++     * Whether any of the dma-bufs added so far is protected memory
++     *
++     * Such a buffer is not for EGL: it is not checked against the formats
++     * EGL imports, and it is not imported.
++     */
++    auto has_protected_plane() const -> bool
++    {
++        return std::any_of(
++            planes.begin(),
++            planes.end(),
++            [](auto const& plane)
++            {
++                return plane.dma_buf != mir::Fd::invalid && mg::is_protected_dmabuf(plane.dma_buf);
++            });
++    }
++
++    void validate_params(int32_t width, int32_t height, uint32_t format, uint32_t /*flags*/, bool is_protected)
+     {
+         // TODO: Validate flags
+         if (width < 1 || height < 1)
+@@ -766,6 +795,13 @@ private:
+                     "Width %i or height %i invalid; both must be >= 1!",
+                     width, height}));
+         }
++        if (is_protected)
++        {
++            /* What can show it (a hardware plane, perhaps after a conversion)
++             * decides about its format, not what EGL can sample.
++             */
++            return;
++        }
+         if (!descriptor_for_format_and_modifiers(mg::DRMFormat{format}, modifier.value(), *provider))
+         {
+             BOOST_THROW_EXCEPTION((
+@@ -783,7 +819,8 @@ private:
+ 
+     void create(int32_t width, int32_t height, uint32_t format, uint32_t flags) override
+     {
+-        validate_params(width, height, format, flags);
++        auto const is_protected = has_protected_plane();
++        validate_params(width, height, format, flags, is_protected);
+ 
+         try
+         {
+@@ -804,11 +841,15 @@ private:
+                 drm_format,
+                 flags,
+                 modifier.value(),
+-                {planes.cbegin(), last_valid_plane}};
++                {planes.cbegin(), last_valid_plane},
++                is_protected};
+ 
+             // We don't need to keep it around, but we do need to ensure that we *can* create a Buffer
+             // from this dma-buf
+-            provider->validate_import(*dma_buf);
++            if (!is_protected)
++            {
++                provider->validate_import(*dma_buf);
++            }
+             send_created_event(buffer_resource);
+         }
+         catch (std::system_error const& err)
+@@ -834,7 +875,8 @@ private:
+         uint32_t format,
+         uint32_t flags) override
+     {
+-        validate_params(width, height, format, flags);
++        auto const is_protected = has_protected_plane();
++        validate_params(width, height, format, flags, is_protected);
+ 
+         try
+         {
+@@ -848,10 +890,14 @@ private:
+                 drm_format,
+                 flags,
+                 modifier.value(),
+-                {planes.cbegin(), last_valid_plane}};
++                {planes.cbegin(), last_valid_plane},
++                is_protected};
+             // We don't need to keep it around, but we do need to ensure that we *can* create a Buffer
+             // from this dma-buf
+-            provider->validate_import(*dma_buf);
++            if (!is_protected)
++            {
++                provider->validate_import(*dma_buf);
++            }
+         }
+         catch (std::system_error const& err)
+         {
+@@ -1355,6 +1401,223 @@ private:
+ 
+ }
+ 
++namespace
++{
++/**
++ * A client's buffer of protected memory (a secure video decoder's output)
++ *
++ * It gets no EGL image: the GPU may not read it, and importing it could fail
++ * and drop the client. Sampled, it is black. It can reach the screen only
++ * handed on as it is (mg::ClientBufferPassthrough) to a display that puts it
++ * on a hardware plane.
++ *
++ * Deliberately not a mg::DMABufBuffer: the paths that take those (GL import,
++ * cross-GPU copy, the GBM import of the bypass path) are not for it.
++ */
++class ProtectedDmabufBuffer :
++    public mg::BufferBasic,
++    public mg::NativeBufferBase,
++    public mg::gl::Texture,
++    public mg::ClientBufferPassthrough
++{
++public:
++    // Note: Must be called with a current EGL context
++    ProtectedDmabufBuffer(
++        WlDmaBufBuffer const& dma_buf,
++        std::shared_ptr<mgc::EGLContextExecutor> egl_delegate,
++        std::function<void()>&& on_consumed,
++        std::function<void()>&& on_release)
++        : tex{get_tex_id()},
++          planes{dma_buf.planes()},
++          size_{dma_buf.size()},
++          format{dma_buf.format()},
++          layout_{dma_buf.layout()},
++          egl_delegate{std::move(egl_delegate)},
++          on_consumed_{std::move(on_consumed)},
++          on_release{std::move(on_release)}
++    {
++        static GLubyte const black[4]{0, 0, 0, 255};
++        glBindTexture(GL_TEXTURE_2D, tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++
++        dmabuf_description_.width = size_.width.as_uint32_t();
++        dmabuf_description_.height = size_.height.as_uint32_t();
++        dmabuf_description_.format = format;
++        dmabuf_description_.modifier = dma_buf.modifier().value_or(DRM_FORMAT_MOD_INVALID);
++        dmabuf_description_.y_inverted = layout_ == mg::gl::Texture::Layout::TopRowFirst;
++        for (auto const& plane : planes)
++        {
++            dmabuf_description_.planes.push_back({plane.dma_buf, plane.offset, plane.stride});
++        }
++
++        /* For the users of the gralloc description: what there is to say in
++         * its terms. A sink for gralloc handles must not take this buffer
++         * (dmabuf_description() says it is not one).
++         */
++        description_.width = size_.width.as_int();
++        description_.height = size_.height.as_int();
++        description_.stride = planes.empty() ? 0 : static_cast<int>(planes.front().stride);
++        description_.format = static_cast<int>(static_cast<uint32_t>(format));
++        description_.usage = gralloc_usage_protected;
++        for (auto const& plane : planes)
++        {
++            description_.fds.push_back(plane.dma_buf);
++        }
++    }
++
++    ~ProtectedDmabufBuffer() override
++    {
++        if (egl_delegate)
++        {
++            egl_delegate->spawn(
++                [tex = tex]()
++                {
++                    glDeleteTextures(1, &tex);
++                });
++        }
++        on_release();
++    }
++
++    mir::geometry::Size size() const override
++    {
++        return size_;
++    }
++
++    MirPixelFormat pixel_format() const override
++    {
++        // What sampling it gives: opaque black
++        return mir_pixel_format_xrgb_8888;
++    }
++
++    NativeBufferBase* native_buffer_base() override
++    {
++        return this;
++    }
++
++    /* What sampling it gives, for those who read pixels (screenshots): the
++     * buffer's own memory is never mapped.
++     */
++    auto map_readable() const -> std::unique_ptr<mrs::Mapping<std::byte const>> override
++    {
++        class BlackMapping : public mrs::Mapping<std::byte const>
++        {
++        public:
++            explicit BlackMapping(geom::Size size)
++                : size_{size},
++                  pixels(static_cast<size_t>(size.width.as_uint32_t()) * size.height.as_uint32_t() * 4, std::byte{0})
++            {
++            }
++
++            auto data() const -> std::byte const* override
++            {
++                return pixels.data();
++            }
++
++            auto len() const -> size_t override
++            {
++                return pixels.size();
++            }
++
++            auto format() const -> MirPixelFormat override
++            {
++                return mir_pixel_format_xrgb_8888;
++            }
++
++            auto stride() const -> geom::Stride override
++            {
++                return geom::Stride{size_.width.as_uint32_t() * 4};
++            }
++
++            auto size() const -> geom::Size override
++            {
++                return size_;
++            }
++
++        private:
++            geom::Size const size_;
++            std::vector<std::byte> const pixels;
++        };
++        return std::make_unique<BlackMapping>(size_);
++    }
++
++    mg::gl::Program const& shader(mg::gl::ProgramFactory& cache) const override
++    {
++        return cache.compile_fragment_shader(
++            &Tex2D,
++            Tex2D.extension_fragment,
++            Tex2D.fragment_fragment);
++    }
++
++    Layout layout() const override
++    {
++        return layout_;
++    }
++
++    void bind() override
++    {
++        glBindTexture(GL_TEXTURE_2D, tex);
++        consumed();
++    }
++
++    auto tex_id() const -> GLuint override
++    {
++        return tex;
++    }
++
++    void add_syncpoint() override
++    {
++    }
++
++    /* ClientBufferPassthrough */
++    auto can_pass_through() const -> bool override
++    {
++        return mg::client_buffer_passthrough_enabled();
++    }
++
++    auto description() const -> Description const& override
++    {
++        return description_;
++    }
++
++    auto is_protected() const -> bool override
++    {
++        return true;
++    }
++
++    void consumed() override
++    {
++        auto consumed = on_consumed_.lock();
++        (*consumed)();
++        *consumed = [](){};
++    }
++
++    auto dmabuf_description() const -> DmabufDescription const* override
++    {
++        return &dmabuf_description_;
++    }
++
++private:
++    /* Android's GRALLOC_USAGE_PROTECTED, as description() reports protected buffers */
++    static constexpr uint64_t gralloc_usage_protected{0x4000};
++
++    GLuint const tex;
++    /* Keeps the dma-bufs open for as long as this buffer is in use */
++    std::vector<PlaneInfo> const planes;
++    geom::Size const size_;
++    mg::DRMFormat const format;
++    Layout const layout_;
++    std::shared_ptr<mgc::EGLContextExecutor> const egl_delegate;
++    mir::Synchronised<std::function<void()>> on_consumed_;
++    std::function<void()> const on_release;
++    Description description_;
++    DmabufDescription dmabuf_description_;
++};
++}
++
+ class mg::LinuxDmaBuf::Instance : public mir::wayland::LinuxDmabufV1
+ {
+ public:
+@@ -1419,11 +1682,19 @@ auto mg::LinuxDmaBuf::buffer_from_resource(
+     wl_resource* buffer,
+     std::function<void()>&& on_consumed,
+     std::function<void()>&& on_release,
+-    std::shared_ptr<mgc::EGLContextExecutor> /*egl_delegate*/)
++    std::shared_ptr<mgc::EGLContextExecutor> egl_delegate)
+     -> std::shared_ptr<Buffer>
+ {
+     if (auto dmabuf = WlDmaBufBuffer::maybe_dmabuf_from_wl_buffer(buffer))
+     {
++        if (dmabuf->is_protected())
++        {
++            return std::make_shared<ProtectedDmabufBuffer>(
++                *dmabuf,
++                std::move(egl_delegate),
++                std::move(on_consumed),
++                std::move(on_release));
++        }
+         return provider->import_dma_buf(
+             *dmabuf,
+             std::move(on_consumed),
+--- a/src/platform/symbols.map
++++ b/src/platform/symbols.map
+@@ -231,3 +231,11 @@ MIR_PLATFORM_2.28T70PRO1 {
+     mir::graphics::client_buffer_passthrough_enabled*;
+   };
+ } MIR_PLATFORM_2.24;
++
++MIR_PLATFORM_2.28T70PRO2 {
++ global:
++  extern "C++" {
++    mir::graphics::dmabuf_exporter_name*;
++    mir::graphics::is_protected_dmabuf*;
++  };
++} MIR_PLATFORM_2.28T70PRO1;
+--- a/src/platforms/wayland/displayclient.cpp
++++ b/src/platforms/wayland/displayclient.cpp
+@@ -552,6 +552,9 @@ auto mgw::DisplayClient::Output::pass_below(std::vector<Element> const& elements
+             : nullptr;
+         if (!passthrough || !passthrough->can_pass_through())
+             return false;
++        // Gralloc handles only: a dma-buf has none to give android_wlegl.
++        if (passthrough->dmabuf_description())
++            return false;
+         // Scaled by the host with wp_viewporter, or shown as it is.
+         if (e.position.size != e.buffer->size() && !owner_->viewporter)
+             return false;
+--- a/tests/unit-tests/platforms/atomic-kms/kms/CMakeLists.txt
++++ b/tests/unit-tests/platforms/atomic-kms/kms/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ mir_add_wrapped_executable(mir_unit_tests_atomic-kms NOINSTALL
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_cursor.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_protected_dmabuf.cpp
+ )
+ 
+ add_dependencies(mir_unit_tests_atomic-kms GMock)
+--- /dev/null
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_dmabuf.cpp
+@@ -0,0 +1,136 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <mir/graphics/dmabuf_protection.h>
++
++#include <mir/fd.h>
++
++#include <fcntl.h>
++#include <linux/udmabuf.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++namespace mg = mir::graphics;
++using namespace ::testing;
++
++namespace
++{
++/* Read by the library the first time it is asked, which is after this */
++[[maybe_unused]] auto const environment_set = setenv("MIR_PROTECTED_DMABUF_EXPORTERS", " udmabuf, test_heap ,", 1);
++
++/* As the kernel prints it for a dma-buf of MT6789's secure video heap (fs/proc/fd.c, dma_buf_show_fdinfo()) */
++char const* const secure_fdinfo =
++    "pos:\t0\n"
++    "flags:\t02000002\n"
++    "mnt_id:\t10\n"
++    "ino:\t1088\n"
++    "size:\t3133440\n"
++    "count:\t4\n"
++    "exp_name:\tmtk_svp_region-aligned\n"
++    "name:\tc2.mtk.avc.decoder.secure\n";
++
++/* A dma-buf of ordinary memory, where the kernel has udmabuf and lets us use it */
++auto make_udmabuf() -> mir::Fd
++{
++    mir::Fd const device{open("/dev/udmabuf", O_RDWR | O_CLOEXEC)};
++    if (device < 0)
++        return mir::Fd{};
++    mir::Fd const memory{memfd_create("mir-test-dmabuf", MFD_ALLOW_SEALING | MFD_CLOEXEC)};
++    auto const size = sysconf(_SC_PAGESIZE);
++    if (memory < 0 || ftruncate(memory, size) < 0 || fcntl(memory, F_ADD_SEALS, F_SEAL_SHRINK) < 0)
++        return mir::Fd{};
++    udmabuf_create create{};
++    create.memfd = memory;
++    create.flags = UDMABUF_FLAGS_CLOEXEC;
++    create.offset = 0;
++    create.size = static_cast<__u64>(size);
++    auto const dmabuf = ioctl(device, UDMABUF_CREATE, &create);
++    return dmabuf < 0 ? mir::Fd{} : mir::Fd{dmabuf};
++}
++}
++
++TEST(DmabufProtection, finds_the_exporter_in_fdinfo)
++{
++    EXPECT_THAT(mg::dmabuf_exporter_name_from_fdinfo(secure_fdinfo), Eq(std::optional<std::string>{"mtk_svp_region-aligned"}));
++    EXPECT_THAT(mg::dmabuf_exporter_name_from_fdinfo("exp_name:\tsystem"), Eq(std::optional<std::string>{"system"}));
++    EXPECT_THAT(mg::dmabuf_exporter_name_from_fdinfo("exp_name:\t\n"), Eq(std::optional<std::string>{""}));
++}
++
++TEST(DmabufProtection, no_exporter_in_the_fdinfo_of_other_files)
++{
++    EXPECT_THAT(mg::dmabuf_exporter_name_from_fdinfo("pos:\t0\nflags:\t02\nmnt_id:\t15\nino:\t3\n"), Eq(std::nullopt));
++    EXPECT_THAT(mg::dmabuf_exporter_name_from_fdinfo(""), Eq(std::nullopt));
++    // Only at the start of a line
++    EXPECT_THAT(mg::dmabuf_exporter_name_from_fdinfo("name:\texp_name:\tmtk_svp_region\n"), Eq(std::nullopt));
++}
++
++TEST(DmabufProtection, secure_heaps_are_protected)
++{
++    for (auto const name : {
++        "mtk_svp_region", "mtk_svp_region-aligned", "mtk_prot_region", "mtk_prot_region-aligned",
++        "mtk_wfd_region", "mtk_wfd_region-aligned", "mtk_svp_page-uncached", "mtk_prot_page-uncached",
++        "mtk_sec_region", "restricted_mtk_cm"})
++    {
++        EXPECT_TRUE(mg::is_protected_dmabuf_exporter(name)) << name;
++    }
++}
++
++TEST(DmabufProtection, ordinary_exporters_are_not_protected)
++{
++    for (auto const name : {
++        "", "system", "system-uncached", "mtk_mm", "mtk_mm-uncached", "mtk_slc", "mtk_svp", "panfrost", "drm",
++        "mediatek", "i915", "amdgpu", "reserved", "restricted"})
++    {
++        EXPECT_FALSE(mg::is_protected_dmabuf_exporter(name)) << name;
++    }
++}
++
++TEST(DmabufProtection, exporters_named_in_the_environment_are_protected_too)
++{
++    EXPECT_TRUE(mg::is_protected_dmabuf_exporter("udmabuf"));
++    EXPECT_TRUE(mg::is_protected_dmabuf_exporter("test_heap-uncached"));
++    EXPECT_FALSE(mg::is_protected_dmabuf_exporter("test"));
++}
++
++TEST(DmabufProtection, files_that_are_not_dmabufs_have_no_exporter_and_are_not_protected)
++{
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const read_end{fds[0]};
++    mir::Fd const write_end{fds[1]};
++
++    EXPECT_THAT(mg::dmabuf_exporter_name(read_end), Eq(std::nullopt));
++    EXPECT_FALSE(mg::is_protected_dmabuf(read_end));
++    EXPECT_THAT(mg::dmabuf_exporter_name(-1), Eq(std::nullopt));
++    EXPECT_FALSE(mg::is_protected_dmabuf(-1));
++}
++
++TEST(DmabufProtection, reads_the_exporter_of_a_real_dmabuf)
++{
++    auto const dmabuf = make_udmabuf();
++    if (dmabuf < 0)
++    {
++        GTEST_SKIP() << "No /dev/udmabuf to make a dma-buf with";
++    }
++
++    EXPECT_THAT(mg::dmabuf_exporter_name(dmabuf), Eq(std::optional<std::string>{"udmabuf"}));
++    // By MIR_PROTECTED_DMABUF_EXPORTERS, set above
++    EXPECT_TRUE(mg::is_protected_dmabuf(dmabuf));
++}

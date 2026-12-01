@@ -1,0 +1,54 @@
+Description: gbm-kms rendering: ARGB8888 output surface for sinks that show client buffers below
+ A sink that offers ClientBufferPassthroughSink (the atomic-kms sink, patch
+ 4007) blends what is rendered over the plane below it, through the
+ transparent hole the shell leaves: the output surface needs its alpha
+ channel. For such a sink it is made ARGB8888 if the sink's GBM allocator has
+ that format; on the primary plane alone it is shown as before ("pixel blend
+ mode" None ignores the alpha). Every other sink gets XRGB8888 as before.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- a/src/platforms/gbm-kms/server/buffer_allocator.cpp
++++ b/src/platforms/gbm-kms/server/buffer_allocator.cpp
+@@ -26,6 +26,7 @@
+ #include <mir/graphics/shm_buffer.h>
+ #include <mir/graphics/egl_context_executor.h>
+ #include <mir/graphics/egl_extensions.h>
++#include <mir/graphics/client_buffer_passthrough.h>
+ #include <mir/graphics/egl_error.h>
+ #include <mir/raii.h>
+ #include <mir/graphics/display.h>
+@@ -529,12 +530,32 @@ auto mgg::GLRenderingProvider::surface_for_sink(
+         {
+             if (bound_display->on_this_sink(sink))
+             {
++                /* A sink that shows client buffers on the plane below its own
++                 * content (protected video, through a transparent hole in what
++                 * is rendered here) blends that content over them: it needs
++                 * the alpha that is rendered. Any other sink gets XRGB8888.
++                 */
++                auto const format =
++                    [&]()
++                    {
++                        if (sink.acquire_compatible_allocator<ClientBufferPassthroughSink>())
++                        {
++                            for (auto const& supported : gbm_allocator->supported_formats())
++                            {
++                                if (supported == DRM_FORMAT_ARGB8888)
++                                {
++                                    return DRMFormat{DRM_FORMAT_ARGB8888};
++                                }
++                            }
++                        }
++                        return DRMFormat{DRM_FORMAT_XRGB8888};
++                    }();
+                 return std::make_unique<GBMOutputSurface>(
+                     dpy,
+                     ctx,
+                     config,
+                     *gbm_allocator,
+-                    DRMFormat{DRM_FORMAT_XRGB8888},
++                    format,
+                     quirks);
+             }
+         }
