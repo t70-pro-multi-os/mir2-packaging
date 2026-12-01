@@ -1,0 +1,65 @@
+Description: input/basic_seat: touchscreen positions follow the output scale
+ The matrix that places a touchscreen on its output had no scale: with a
+ scaled output (qtmir sets scale = grid unit / 8, 1.75 on a 2240x1400
+ panel) the evdev platform delivered touches in panel pixels into a scene
+ that is 1280x800. Everything below and right of that area could not be
+ touched, the rest was hit at the wrong place. Only the evdev input
+ platform is affected; a nested server (mir:wayland) gets logical
+ positions from its host.
+ .
+ Upstream commits 79a46e79b301 ("input/basic_seat: scale input events in
+ transformation matrix") and 13a163ccaa1b ("input/basic_seat: scale
+ rotation sizes in transformation as well").
+Origin: upstream, https://github.com/canonical/mir/commit/79a46e79b30104e98d9d2c9ea5a73d2b46d307b4
+Origin: upstream, https://github.com/canonical/mir/commit/13a163ccaa1b63ead2e6a21f46592cc1d1478489
+Author: Muhammad Asif <thevancedgamer@mentallysanemainliners.org>
+
+Index: mir/src/server/input/basic_seat.cpp
+===================================================================
+--- mir.orig/src/server/input/basic_seat.cpp
++++ mir/src/server/input/basic_seat.cpp
+@@ -59,31 +59,32 @@ struct mi::BasicSeat::OutputTracker : mg
+                 auto output_size = output.modes[output.current_mode_index].size;
+                 auto width = output_size.width.as_int();
+                 auto height = output_size.height.as_int();
++                auto scale = 1 / output.scale;
+                 OutputInfo::Matrix output_matrix{{
+-                    1.0f, 0.0f, float(output.top_left.x.as_int()),
+-                    0.0f, 1.0f, float(output.top_left.y.as_int())}};
++                    scale, 0.0f, float(output.top_left.x.as_int()),
++                    0.0f, scale, float(output.top_left.y.as_int())}};
+ 
+                 switch (output.orientation)
+                 {
+                 case mir_orientation_left:
+                     output_matrix[0] = 0;
+-                    output_matrix[1] = -1;
+-                    output_matrix[2] += height;
+-                    output_matrix[3] = 1;
++                    output_matrix[1] = -scale;
++                    output_matrix[2] += height * scale;
++                    output_matrix[3] = scale;
+                     output_matrix[4] = 0;
+                     break;
+                 case mir_orientation_right:
+                     output_matrix[0] = 0;
+-                    output_matrix[1] = 1;
+-                    output_matrix[3] = -1;
++                    output_matrix[1] = scale;
++                    output_matrix[3] = -scale;
+                     output_matrix[4] = 0;
+-                    output_matrix[5] += width;
++                    output_matrix[5] += width * scale;
+                     break;
+                 case mir_orientation_inverted:
+-                    output_matrix[0] = -1;
+-                    output_matrix[2] += width;
+-                    output_matrix[4] = -1;
+-                    output_matrix[5] += height;
++                    output_matrix[0] = -scale;
++                    output_matrix[2] += width * scale;
++                    output_matrix[4] = -scale;
++                    output_matrix[5] += height * scale;
+                     break;
+                 default:
+                     break;
