@@ -1,0 +1,89 @@
+Description: Client buffer pass-through: a part of the buffer, turned or mirrored
+ The shell (qtmir) draws its scene turned when the device is held another way
+ (Lomiri turns the shell in the scene, not the output), shows windows cropped
+ by their frame, and clients give a wp_viewport source rectangle (a video
+ decoder's padding rows). A buffer passed below the shell's frame has to follow:
+ .
+  - ClientBufferPassthroughSink::Element gains source (the part of the buffer
+    to show, buffer pixels; empty = all), mirrored and rotation (0, 90, 180,
+    270 clockwise on the sink's image), with defaults that mean what an
+    Element meant before;
+  - ClientBufferPassthroughSink::can_place() says whether the sink honours
+    them. False unless overridden: the nested Wayland output (4002, 4003),
+    which hands buffers on as they are, is not touched and keeps getting
+    whole upright buffers only. A sink that converts the buffer for a plane
+    of its own (KMS, with the secure blitter) overrides it;
+  - MIR_GRAPHICS_CLIENT_BUFFER_PASSTHROUGH_PLACEMENT for users of the header
+    that build against either.
+ .
+ Element::position is now described as what it always was: pixels of the
+ sink's own image.
+ .
+ Header only. Element's size changes: Mir's platform modules and qtmir must
+ be built against the same header.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+---
+--- a/include/platform/mir/graphics/client_buffer_passthrough.h
++++ b/include/platform/mir/graphics/client_buffer_passthrough.h
+@@ -20,6 +20,12 @@
+ #include <mir/graphics/platform.h>
+ #include <mir/geometry/rectangle.h>
+ 
++/**
++ * ClientBufferPassthroughSink::Element has source, mirrored and rotation, and
++ * the sink says whether it honours them (can_place()).
++ */
++#define MIR_GRAPHICS_CLIENT_BUFFER_PASSTHROUGH_PLACEMENT 1
++
+ #include <cstdint>
+ #include <memory>
+ #include <vector>
+@@ -96,11 +102,45 @@ public:
+     {
+         /** Must be a ClientBufferPassthrough buffer; kept until the host is done with it. */
+         std::shared_ptr<Buffer> buffer;
+-        /** In the sink's coordinates (its view_area()'s origin at 0,0), in buffer pixels. */
++        /**
++         * The box the image fills, in the pixels of the sink's own image
++         * (the frame given to set_next_image(), its top left at 0,0).
++         */
+         geometry::Rectangle position;
++
++        /*
++         * The rest only for a sink that can_place(); another sink is given
++         * the defaults (the whole buffer, upright).
++         */
++
++        /**
++         * The part of the buffer to show, in buffer pixels (before mirrored
++         * and rotation); empty, the default: all of it.
++         */
++        geometry::RectangleD source{};
++        /** That part is flipped left to right first. */
++        bool mirrored{false};
++        /**
++         * Then turned clockwise, as seen on the sink's image, by 0, 90, 180
++         * or 270 degrees, and scaled to fill position. With 90, and not
++         * mirrored, the top left pixel of source is at position's top right
++         * corner and source's width runs down position's height.
++         */
++        int rotation{0};
+     };
+ 
+     /**
++     * Whether pass_below() honours Element's source, mirrored and rotation
++     * (a display that converts the buffer for its plane can; a nested output,
++     * which hands the buffer on as it is, shows whole upright buffers only).
++     * Elements that need them must not be given to a sink that cannot.
++     */
++    virtual auto can_place() const -> bool
++    {
++        return false;
++    }
++
++    /**
+      * With the next post(): shows these, lowest first, below the sink's own
+      * content, and nothing else. Returns false, and shows none, if it cannot
+      * show them all.

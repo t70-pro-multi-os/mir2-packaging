@@ -26,3 +26,5 @@
 4006_linux-dmabuf-protected-buffers.patch
 4007_atomic-kms-client-buffers-on-the-plane-below.patch
 4008_gbm-kms-rendering-argb-output-for-passthrough-sinks.patch
+4011_dmabuf-buffers-external-images-sampled-directly.patch
+4012_client-buffer-passthrough-placement.patch
