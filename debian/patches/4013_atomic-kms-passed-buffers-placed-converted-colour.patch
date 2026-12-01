@@ -26,6 +26,12 @@ Description: atomic-kms: passed client buffers placed as the shell placed them
     the commit, the fence did not signal) is remembered by the kind of buffer
     and its place, and not converted and tried again for the next 60
     requests: a video is a new buffer with every frame.
+  - The converter is not trusted to keep protected content in protected
+    memory. Of a protected buffer's result Mir reads who exported each
+    dma-buf (dmabuf_protection(), for every result), and one that is not
+    memory of a secure heap, or cannot be told to be, is given back to the
+    module and goes on no plane: a plane shows ordinary memory as an
+    ordinary layer, which a capture reads.
   - ProtectedBufferConverter::use_instance() replaces the module of the
     environment (tests).
   - The log says when a buffer goes on the plane below and when none is
@@ -39,7 +45,18 @@ Forwarded: no
 Last-Update: 2026-12-02
 --- a/include/platform/mir/graphics/protected_buffer_converter.h
 +++ b/include/platform/mir/graphics/protected_buffer_converter.h
-@@ -45,7 +45,7 @@
+@@ -30,6 +30,10 @@
+  * must itself be protected memory when the source is. It never maps either
+  * buffer, and neither does Mir.
+  *
++ * Mir does not take the module's word for it: of a protected source's result
++ * it reads who exported each dma-buf (see mir/graphics/dmabuf_protection.h),
++ * and a result that is not memory of a secure heap is given back unshown.
++ *
+  * Mir loads the module named by the environment variable
+  * MIR_PROTECTED_BUFFER_CONVERTER (a path for dlopen), once, when the first
+  * protected buffer is to be shown, and calls
+@@ -45,7 +49,7 @@
  extern "C" {
  #endif
  
@@ -48,7 +65,7 @@ Last-Update: 2026-12-02
  #define MIR_PROTECTED_BUFFER_MAX_PLANES 4
  
  /* The module's entry point */
-@@ -53,9 +53,20 @@ extern "C" {
+@@ -53,9 +57,20 @@ extern "C" {
  
  /* convert() results; a negative errno is a failure (the buffer is not shown: a black area) */
  #define MIR_PROTECTED_BUFFER_CONVERTED 0
@@ -70,12 +87,13 @@ Last-Update: 2026-12-02
  struct mir_protected_buffer
  {
      uint32_t width;
-@@ -75,11 +86,28 @@ struct mir_protected_buffer_request
+@@ -75,11 +90,29 @@ struct mir_protected_buffer_request
  {
      /* The client's buffer. The fds are Mir's, good for the duration of the call. */
      struct mir_protected_buffer source;
 -    /* The size the whole source has on screen, in pixels: the size to produce */
-+    /* 1: the source is protected memory, and so must the result be; else 0 */
++    /* 1: the source is protected memory, and so must the result be (Mir
++     * checks the result's dma-bufs, and shows nothing else); else 0 */
 +    uint32_t is_protected;
 +    /*
 +     * The part of the source to show, in source pixels as 16.16 fixed point
@@ -102,7 +120,7 @@ Last-Update: 2026-12-02
      /* DRM formats the plane takes, as the kernel lists them */
      uint32_t num_formats;
      uint32_t const* formats;
-@@ -87,13 +115,20 @@ struct mir_protected_buffer_request
+@@ -87,13 +120,20 @@ struct mir_protected_buffer_request
  
  struct mir_protected_buffer_result
  {
@@ -455,7 +473,7 @@ Last-Update: 2026-12-02
  
      std::shared_ptr<BufferBelow> shown;
      std::shared_ptr<FBHandle const> test_fb;
-@@ -585,56 +674,118 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -585,56 +674,120 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
          tested = tested_below;
      }
      // The buffer that is on screen, where it is: nothing to make
@@ -545,6 +563,8 @@ Last-Update: 2026-12-02
          case ProtectedBufferConverter::Outcome::failed:
 -            return nullptr;
 +            return refuse("the converter failed");
++        case ProtectedBufferConverter::Outcome::unprotected:
++            return refuse("it is protected, and what the converter made of it is not protected memory");
          }
      }
  
@@ -587,7 +607,7 @@ Last-Update: 2026-12-02
      below->format = description->format;
      below->size = size;
  
-@@ -646,32 +797,22 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -646,32 +799,22 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
          tested && shown &&
          shown->format == below->format &&
          shown->size == below->size &&
@@ -628,7 +648,7 @@ Last-Update: 2026-12-02
      auto const shows_them_all = elements.empty() || below;
  
      std::lock_guard lock{passthrough_mutex};
-@@ -699,8 +840,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
+@@ -699,8 +842,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
      }
  
      /* The frame goes alone, then, its hole empty (black). The client still
@@ -647,7 +667,7 @@ Last-Update: 2026-12-02
      if (!below->consumed)
      {
          below->consumed = true;
-@@ -721,6 +871,23 @@ void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& be
+@@ -721,6 +873,23 @@ void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& be
          tested_below = below != nullptr;
      }
  
@@ -715,7 +735,15 @@ Last-Update: 2026-12-02
  }
 --- a/src/platforms/atomic-kms/server/kms/protected_buffer_converter.cpp
 +++ b/src/platforms/atomic-kms/server/kms/protected_buffer_converter.cpp
-@@ -95,12 +95,29 @@ auto valid(mir_protected_buffer const& buffer) -> bool
+@@ -18,6 +18,7 @@
+ 
+ #include <mir/log.h>
+ 
++#include <atomic>
+ #include <cstdlib>
+ #include <cstring>
+ #include <dlfcn.h>
+@@ -95,16 +96,36 @@ auto valid(mir_protected_buffer const& buffer) -> bool
  }
  }
  
@@ -748,8 +776,17 @@ Last-Update: 2026-12-02
 +    the_instance = std::move(converter);
  }
  
- mga::ProtectedBufferConverter::ProtectedBufferConverter(mir_protected_buffer_converter const& module)
-@@ -118,7 +135,8 @@ mga::ProtectedBufferConverter::~ProtectedBufferConverter()
+-mga::ProtectedBufferConverter::ProtectedBufferConverter(mir_protected_buffer_converter const& module)
+-    : module{module}
++mga::ProtectedBufferConverter::ProtectedBufferConverter(
++    mir_protected_buffer_converter const& module,
++    ProtectionOf protection_of)
++    : module{module},
++      protection_of{std::move(protection_of)}
+ {
+ }
+ 
+@@ -118,7 +139,8 @@ mga::ProtectedBufferConverter::~ProtectedBufferConverter()
  
  auto mga::ProtectedBufferConverter::convert(
      ClientBufferPassthrough::DmabufDescription const& source,
@@ -759,7 +796,7 @@ Last-Update: 2026-12-02
      std::vector<uint32_t> const& formats,
      Converted& result) -> Outcome
  {
-@@ -143,9 +161,19 @@ auto mga::ProtectedBufferConverter::convert(
+@@ -143,9 +165,19 @@ auto mga::ProtectedBufferConverter::convert(
          request.source.offsets[i] = source.planes[i].offset;
          request.source.strides[i] = source.planes[i].stride;
      }
@@ -782,7 +819,48 @@ Last-Update: 2026-12-02
      request.num_formats = static_cast<uint32_t>(formats.size());
      request.formats = formats.data();
  
-@@ -191,6 +219,8 @@ auto mga::ProtectedBufferConverter::convert(
+@@ -185,12 +217,49 @@ auto mga::ProtectedBufferConverter::convert(
+         return Outcome::failed;
+     }
+ 
++    if (is_protected)
++    {
++        /* Protected content stays in protected memory: a plane shows a buffer
++         * of ordinary memory as an ordinary layer, which a capture can read.
++         * Whether the secure blitter refuses to write there is the device's
++         * business; that nothing of the kind goes on a plane is Mir's. Asked
++         * of the kernel for every result (an fd's number says nothing about
++         * what is behind it this time); it is one small read.
++         */
++        for (auto i = 0u; i < converted.buffer.num_planes; ++i)
++        {
++            auto const fd = converted.buffer.fds[i];
++            auto const protection = protection_of(fd);
++            if (protection != DmabufProtection::protected_memory)
++            {
++                static std::atomic<int> logged{0};
++                if (logged.fetch_add(1) < 10)
++                {
++                    auto const exporter = dmabuf_exporter_name(fd);
++                    mir::log_error(
++                        "The protected buffer converter returned %s for a protected buffer (plane %u, exporter %s): "
++                        "given back, and not shown",
++                        protection == DmabufProtection::unknown
++                            ? "memory that cannot be told to be protected"
++                            : "memory that is not protected",
++                        i,
++                        exporter ? exporter->c_str() : "not known");
++                }
++                // Back to the module, fence and all
++                result = Converted{};
++                return Outcome::unprotected;
++            }
++        }
++    }
++
+     auto& description = result.description;
+     description.width = converted.buffer.width;
+     description.height = converted.buffer.height;
      description.format = converted.buffer.format;
      description.modifier = converted.buffer.modifier;
      description.y_inverted = false;
@@ -793,7 +871,7 @@ Last-Update: 2026-12-02
      {
 --- a/src/platforms/atomic-kms/server/kms/protected_buffer_converter.h
 +++ b/src/platforms/atomic-kms/server/kms/protected_buffer_converter.h
-@@ -19,9 +19,10 @@
+@@ -19,9 +19,13 @@
  
  #include <mir/graphics/client_buffer_passthrough.h>
  #include <mir/graphics/protected_buffer_converter.h>
@@ -802,13 +880,18 @@ Last-Update: 2026-12-02
  
 +#include "underlay.h"
 +
++#include <mir/graphics/dmabuf_protection.h>
++
++#include <functional>
  #include <memory>
  #include <vector>
  
-@@ -44,6 +45,13 @@ public:
+@@ -44,15 +48,34 @@ public:
       */
      static auto instance() -> std::shared_ptr<ProtectedBufferConverter>;
  
+-    /** Takes over the module's functions: destroy() is called when this goes */
+-    explicit ProtectedBufferConverter(mir_protected_buffer_converter const& module);
 +    /**
 +     * Makes instance() give this one (or none, for nullptr) from now on, and
 +     * the environment is not asked: for a display that has a converter of
@@ -816,10 +899,32 @@ Last-Update: 2026-12-02
 +     */
 +    static void use_instance(std::shared_ptr<ProtectedBufferConverter> converter);
 +
-     /** Takes over the module's functions: destroy() is called when this goes */
-     explicit ProtectedBufferConverter(mir_protected_buffer_converter const& module);
++    /** What the memory behind a dma-buf's fd is: dmabuf_protection(), or a test's word for it */
++    using ProtectionOf = std::function<DmabufProtection(int fd)>;
++
++    /**
++     * Takes over the module's functions: destroy() is called when this goes
++     *
++     * \param protection_of how the result of a protected buffer is checked
++     */
++    explicit ProtectedBufferConverter(
++        mir_protected_buffer_converter const& module,
++        ProtectionOf protection_of = &dmabuf_protection);
      ~ProtectedBufferConverter();
-@@ -61,13 +69,22 @@ public:
+ 
+     enum class Outcome
+     {
+         converted,
+         as_it_is,
+-        failed
++        failed,
++        /** The module's result for a protected buffer is not (known to be)
++         *  protected memory: given back to it, and not for any plane */
++        unprotected
+     };
+ 
+     struct Converted
+@@ -61,13 +84,26 @@ public:
          ClientBufferPassthrough::DmabufDescription description;
          /* Signals when the content is complete; invalid when it already is */
          mir::Fd fence;
@@ -834,6 +939,10 @@ Last-Update: 2026-12-02
 +     * The part `placement.source` of `source`, flipped and turned as
 +     * `placement` says, at the size of `placement.destination`, in one of
 +     * `formats`
++     *
++     * When `is_protected`, every dma-buf of the result must be memory of a
++     * secure heap, read from the kernel for each result: the module is not
++     * trusted to keep protected content in protected memory.
 +     */
      auto convert(
          ClientBufferPassthrough::DmabufDescription const& source,
@@ -843,6 +952,14 @@ Last-Update: 2026-12-02
          std::vector<uint32_t> const& formats,
          Converted& result) -> Outcome;
  
+@@ -76,6 +112,7 @@ private:
+     ProtectedBufferConverter& operator=(ProtectedBufferConverter const&) = delete;
+ 
+     mir_protected_buffer_converter const module;
++    ProtectionOf const protection_of;
+ };
+ }
+ }
 --- a/src/platforms/atomic-kms/server/kms/underlay.cpp
 +++ b/src/platforms/atomic-kms/server/kms/underlay.cpp
 @@ -82,18 +82,48 @@ auto mga::choose_underlay_layout(std::vector<PlaneDescription> const& planes, ui
@@ -1298,15 +1415,18 @@ Last-Update: 2026-12-02
  TEST_F(AtomicKMSOutputUnderlay, a_buffer_cut_at_the_left_edge_keeps_its_place)
 --- a/tests/unit-tests/platforms/atomic-kms/kms/test_display_sink_passthrough.cpp
 +++ b/tests/unit-tests/platforms/atomic-kms/kms/test_display_sink_passthrough.cpp
-@@ -16,6 +16,7 @@
+@@ -16,8 +16,10 @@
  
  #include "src/platforms/atomic-kms/server/kms/display_sink.h"
  #include "src/platforms/atomic-kms/server/kms/kms_output.h"
 +#include "src/platforms/atomic-kms/server/kms/protected_buffer_converter.h"
  #include <mir/graphics/buffer_basic.h>
  #include <mir/graphics/client_buffer_passthrough.h>
++#include <mir/graphics/dmabuf_protection.h>
  #include <mir/graphics/drm_formats.h>
-@@ -140,6 +141,57 @@ public:
+ #include <mir/graphics/kms_framebuffer.h>
+ #include <mir/graphics/platform.h>
+@@ -140,6 +142,59 @@ public:
      int times_consumed{0};
  };
  
@@ -1318,6 +1438,8 @@ Last-Update: 2026-12-02
 +    mir_protected_buffer_result result{};
 +    int converts{0};
 +    std::vector<uint64_t> released;
++    /* What the memory behind the result's fds is (they are numbers here, not files) */
++    mg::DmabufProtection result_protection{mg::DmabufProtection::protected_memory};
 +
 +    FakeConverterModule()
 +    {
@@ -1364,7 +1486,7 @@ Last-Update: 2026-12-02
  MATCHER_P(IsFramebuffer, fb_id, "")
  {
      return static_cast<uint32_t>(arg) == static_cast<uint32_t>(fb_id);
-@@ -220,6 +272,18 @@ struct AtomicDisplaySinkPassthrough : Test
+@@ -220,6 +275,20 @@ struct AtomicDisplaySinkPassthrough : Test
          return {std::move(sink), passthrough};
      }
  
@@ -1377,13 +1499,15 @@ Last-Update: 2026-12-02
 +    void use_converter(FakeConverterModule& module)
 +    {
 +        mga::ProtectedBufferConverter::use_instance(
-+            std::make_shared<mga::ProtectedBufferConverter>(module.functions()));
++            std::make_shared<mga::ProtectedBufferConverter>(
++                module.functions(),
++                [&module](int) { return module.result_protection; }));
 +    }
 +
      NiceMock<mtd::MockDRM> mock_drm;
      NiceMock<mtd::MockGBM> mock_gbm;
      int const drm_fd{open("/dev/dri/card0", 0, 0)};
-@@ -232,6 +296,33 @@ struct AtomicDisplaySinkPassthrough : Test
+@@ -232,6 +301,33 @@ struct AtomicDisplaySinkPassthrough : Test
      std::shared_ptr<StubProtectedBuffer> const video{
          std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 23)};
      geom::Rectangle const place{{100, 200}, {1280, 720}};
@@ -1417,7 +1541,7 @@ Last-Update: 2026-12-02
  };
  }
  
-@@ -612,3 +703,333 @@ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
+@@ -612,3 +708,383 @@ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
      sink.reset();
      Mock::VerifyAndClearExpectations(&mock_drm);
  }
@@ -1751,10 +1875,88 @@ Last-Update: 2026-12-02
 +    // Nothing to show is no failure
 +    EXPECT_TRUE(passthrough->place_below({}, {}));
 +}
++
++/* Protected content stays in protected memory */
++TEST_F(AtomicDisplaySinkPassthrough, a_protected_buffer_converted_into_ordinary_memory_goes_on_no_plane)
++{
++    FakeConverterModule module;
++    // A module that blits a secure decoder's output into the ordinary heap
++    module.result_protection = mg::DmabufProtection::not_protected;
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++    auto const decoded = make_decoder_buffer();
++    ASSERT_TRUE(decoded->is_protected());
++
++    // Its result is not imported, made a framebuffer of, or asked about
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++
++    EXPECT_FALSE(passthrough->place_below(element(decoded, place), placed()));
++    EXPECT_THAT(module.converts, Eq(1));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++
++    // The frame goes alone: a black area
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    post_frame(*sink, 2);
++
++    // And such a module is not asked frame after frame
++    for (auto i = 0; i != 60; ++i)
++    {
++        EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
++    }
++    EXPECT_THAT(module.converts, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_result_that_cannot_be_told_to_be_protected_goes_on_no_plane_either)
++{
++    FakeConverterModule module;
++    module.result_protection = mg::DmabufProtection::unknown;
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
 --- a/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
 +++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
-@@ -93,6 +93,8 @@ struct ProtectedBufferConverter : Test
+@@ -18,6 +18,7 @@
+ 
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
++#include <map>
+ #include <unistd.h>
+ 
+ #include <gtest/gtest.h>
+@@ -90,19 +91,38 @@ struct ProtectedBufferConverter : Test
+         module.result.cookie = 0xc00c1e;
+     }
+ 
++    /* A converter of the module, told by the test what the memory behind the result's fds is
++     * (they are numbers here, not files the kernel could be asked about)
++     */
++    auto make_converter() -> std::shared_ptr<mga::ProtectedBufferConverter>
++    {
++        return std::make_shared<mga::ProtectedBufferConverter>(
++            module.functions(),
++            [this](int fd)
++            {
++                asked_about.push_back(fd);
++                auto const found = protection.find(fd);
++                return found != protection.end() ? found->second : mg::DmabufProtection::protected_memory;
++            });
++    }
++
      FakeModule module;
++    std::map<int, mg::DmabufProtection> protection;
++    std::vector<int> asked_about;
      mg::ClientBufferPassthrough::DmabufDescription source;
      std::vector<uint32_t> const formats{DRM_FORMAT_XRGB8888, DRM_FORMAT_YUYV};
 +    /* The whole buffer, upright, 1280x720 on screen */
@@ -1762,7 +1964,10 @@ Last-Update: 2026-12-02
  };
  }
  
-@@ -102,7 +104,7 @@ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
+ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
+ {
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      mga::ProtectedBufferConverter::Converted converted;
  
      ASSERT_THAT(
@@ -1771,7 +1976,7 @@ Last-Update: 2026-12-02
          Eq(mga::ProtectedBufferConverter::Outcome::converted));
  
      EXPECT_THAT(module.request.source.width, Eq(1920u));
-@@ -115,19 +117,65 @@ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
+@@ -115,19 +135,65 @@ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
      EXPECT_THAT(module.request.source.fds[2], Eq(-1));
      EXPECT_THAT(module.request.source.offsets[1], Eq(1920u * 1088u));
      EXPECT_THAT(module.request.source.strides[1], Eq(1920u));
@@ -1790,7 +1995,7 @@ Last-Update: 2026-12-02
  
 +TEST_F(ProtectedBufferConverter, asks_the_module_for_the_part_of_the_buffer_turned_as_placed)
 +{
-+    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
 +    mga::ProtectedBufferConverter::Converted converted;
 +    // A decoder's 1920x1080 picture in its 1920x1088 buffer, less half a pixel at the left, on its side
 +    mga::UnderlayPlacement const turned{{{0.5, 0}, {1919.5, 1080}}, {{0, 0}, {720, 1280}}, true, 270};
@@ -1816,7 +2021,7 @@ Last-Update: 2026-12-02
 +    module.result.buffer.strides[0] = 1280 * 2;
 +    module.result.color_encoding = MIR_PROTECTED_BUFFER_COLOR_ENCODING_BT709;
 +    module.result.color_range = MIR_PROTECTED_BUFFER_COLOR_RANGE_LIMITED;
-+    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
 +    mga::ProtectedBufferConverter::Converted converted;
 +
 +    ASSERT_THAT(
@@ -1830,7 +2035,8 @@ Last-Update: 2026-12-02
 +
  TEST_F(ProtectedBufferConverter, gives_the_modules_buffer_and_returns_it_when_let_go)
  {
-     auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      {
          mga::ProtectedBufferConverter::Converted converted;
          ASSERT_THAT(
@@ -1839,7 +2045,12 @@ Last-Update: 2026-12-02
              Eq(mga::ProtectedBufferConverter::Outcome::converted));
  
          EXPECT_THAT(converted.description.width, Eq(1280u));
-@@ -158,7 +206,7 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
+@@ -154,11 +220,11 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
+     mir::Fd const other_end{fds[0]};
+     module.result.fence_fd = fds[1];
+ 
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      {
          mga::ProtectedBufferConverter::Converted converted;
          ASSERT_THAT(
@@ -1848,7 +2059,12 @@ Last-Update: 2026-12-02
              Eq(mga::ProtectedBufferConverter::Outcome::converted));
          EXPECT_THAT(static_cast<int>(converted.fence), Eq(fds[1]));
      }
-@@ -173,7 +221,7 @@ TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
+@@ -169,11 +235,11 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
+ TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
+ {
+     module.outcome = MIR_PROTECTED_BUFFER_AS_IT_IS;
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      mga::ProtectedBufferConverter::Converted converted;
  
      EXPECT_THAT(
@@ -1857,7 +2073,12 @@ Last-Update: 2026-12-02
          Eq(mga::ProtectedBufferConverter::Outcome::as_it_is));
      EXPECT_THAT(converted.hold, IsNull());
      EXPECT_THAT(module.released, IsEmpty());
-@@ -186,7 +234,7 @@ TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
+@@ -182,11 +248,11 @@ TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
+ TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
+ {
+     module.outcome = -EIO;
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      mga::ProtectedBufferConverter::Converted converted;
  
      EXPECT_THAT(
@@ -1866,7 +2087,12 @@ Last-Update: 2026-12-02
          Eq(mga::ProtectedBufferConverter::Outcome::failed));
      EXPECT_THAT(converted.hold, IsNull());
      EXPECT_THAT(module.released, IsEmpty());
-@@ -199,7 +247,7 @@ TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
+@@ -195,11 +261,11 @@ TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
+ TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
+ {
+     module.result.buffer.num_planes = 0;
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      mga::ProtectedBufferConverter::Converted converted;
  
      EXPECT_THAT(
@@ -1875,7 +2101,12 @@ Last-Update: 2026-12-02
          Eq(mga::ProtectedBufferConverter::Outcome::failed));
      EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
  }
-@@ -211,7 +259,7 @@ TEST_F(ProtectedBufferConverter, the_module_is_not_asked_about_buffers_without_p
+@@ -207,11 +273,11 @@ TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
+ TEST_F(ProtectedBufferConverter, the_module_is_not_asked_about_buffers_without_planes)
+ {
+     source.planes.clear();
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
      mga::ProtectedBufferConverter::Converted converted;
  
      EXPECT_THAT(
@@ -1884,8 +2115,12 @@ Last-Update: 2026-12-02
          Eq(mga::ProtectedBufferConverter::Outcome::failed));
      EXPECT_THAT(module.converts, Eq(0));
  }
-@@ -223,7 +271,7 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
-         auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
+@@ -220,10 +286,10 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
+ {
+     std::shared_ptr<void> hold;
+     {
+-        auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++        auto const converter = make_converter();
          mga::ProtectedBufferConverter::Converted converted;
          ASSERT_THAT(
 -            converter->convert(source, {1280, 720}, formats, converted),
@@ -1893,14 +2128,14 @@ Last-Update: 2026-12-02
              Eq(mga::ProtectedBufferConverter::Outcome::converted));
          hold = converted.hold;
      }
-@@ -234,3 +282,20 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
+@@ -234,3 +300,116 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
      EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
      EXPECT_TRUE(module.destroyed);
  }
 +
 +TEST_F(ProtectedBufferConverter, the_part_asked_for_never_ends_past_the_buffers_edge)
 +{
-+    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
 +    mga::ProtectedBufferConverter::Converted converted;
 +    // Two thirds of the buffer, from a third in: neither edge nor size is a whole number of 65536ths
 +    auto const placement =
@@ -1913,6 +2148,102 @@ Last-Update: 2026-12-02
 +
 +    EXPECT_THAT(uint64_t{module.request.crop_x} + module.request.crop_w, Eq(uint64_t{1920} << 16));
 +    EXPECT_THAT(uint64_t{module.request.crop_y} + module.request.crop_h, Eq(uint64_t{1088} << 16));
++}
++
++TEST_F(ProtectedBufferConverter, the_result_of_a_protected_buffer_must_be_protected_memory)
++{
++    auto const converter = make_converter();
++    module.result.buffer.num_planes = 2;
++    module.result.buffer.fds[1] = 24;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    ASSERT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++    // Every plane of the result was asked about, and nothing of the source (it is what it is)
++    EXPECT_THAT(asked_about, ElementsAre(23, 24));
++    EXPECT_THAT(module.released, IsEmpty());
++}
++
++TEST_F(ProtectedBufferConverter, a_result_of_ordinary_memory_for_a_protected_buffer_is_given_back_unshown)
++{
++    auto const converter = make_converter();
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const other_end{fds[0]};
++    module.result.fence_fd = fds[1];
++    // As a module that blits into the ordinary heap would give
++    protection[23] = mg::DmabufProtection::not_protected;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++
++    // Nothing of it is left for a plane, and the module has it back, fence and all
++    EXPECT_THAT(converted.description.planes, IsEmpty());
++    EXPECT_THAT(converted.hold, IsNull());
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++    EXPECT_THAT(fcntl(fds[1], F_GETFD), Eq(-1));
++}
++
++TEST_F(ProtectedBufferConverter, one_plane_of_ordinary_memory_is_enough_to_refuse_the_result)
++{
++    auto const converter = make_converter();
++    module.result.buffer.num_planes = 2;
++    module.result.buffer.fds[1] = 24;
++    protection[24] = mg::DmabufProtection::not_protected;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
++
++TEST_F(ProtectedBufferConverter, a_result_that_cannot_be_told_to_be_protected_is_not_taken_for_protected)
++{
++    auto const converter = make_converter();
++    // The kernel could not be asked (no file descriptor left, say)
++    protection[23] = mg::DmabufProtection::unknown;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
++
++TEST_F(ProtectedBufferConverter, the_result_of_an_ordinary_buffer_may_be_ordinary_memory)
++{
++    auto const converter = make_converter();
++    protection[23] = mg::DmabufProtection::not_protected;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, false, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++    EXPECT_THAT(asked_about, IsEmpty());
++    EXPECT_THAT(module.released, IsEmpty());
++}
++
++TEST_F(ProtectedBufferConverter, the_kernel_is_asked_about_a_result_when_nobody_else_is_named)
++{
++    /* The converter as the display makes it: the result's fd is whatever the
++     * module says, and here it is a pipe, which is nobody's protected memory.
++     */
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const read_end{fds[0]};
++    mir::Fd const write_end{fds[1]};
++    module.result.buffer.fds[0] = read_end;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
 +}
 --- a/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
 +++ b/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
