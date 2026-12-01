@@ -28,3 +28,4 @@
 4008_gbm-kms-rendering-argb-output-for-passthrough-sinks.patch
 4011_dmabuf-buffers-external-images-sampled-directly.patch
 4012_client-buffer-passthrough-placement.patch
+4013_atomic-kms-passed-buffers-placed-converted-colour.patch
