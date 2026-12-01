@@ -6,6 +6,11 @@ mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro9) res
     a 2240x1400 panel) touches arrived in panel pixels in a 1280x800 scene:
     whatever is drawn below or right of that could not be touched, the
     rest was hit 1.75 times too far from the top left corner.
+  * debian/patches/4006: the framebuffer a gbm-kms display sink clears the
+    screen with covers the mode. It had the size of the logical area,
+    smaller than the mode on a scaled output: every display-on logged
+    "Failed to set CRTC: No space left on device (28)" and "has no
+    associated CRTC to schedule page flips on" and set the mode twice.
 
  -- lexia lim <limlexia@gmail.com>  Wed, 02 Dec 2026 08:20:00 +0900
 
