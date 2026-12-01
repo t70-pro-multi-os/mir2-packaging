@@ -4,43 +4,46 @@ Description: Client buffer pass-through: a part of the buffer, turned or mirrore
  by their frame, and clients give a wp_viewport source rectangle (a video
  decoder's padding rows). A buffer passed below the shell's frame has to follow:
  .
-  - ClientBufferPassthroughSink::Element gains source (the part of the buffer
+  - ClientBufferPassthroughSink::Placement: source (the part of the buffer
     to show, buffer pixels; empty = all), mirrored and rotation (0, 90, 180,
-    270 clockwise on the sink's image), with defaults that mean what an
-    Element meant before;
+    270 clockwise on the sink's image);
   - ClientBufferPassthroughSink::can_place() says whether the sink honours
-    them. False unless overridden: the nested Wayland output (4002, 4003),
-    which hands buffers on as they are, is not touched and keeps getting
-    whole upright buffers only. A sink that converts the buffer for a plane
-    of its own (KMS, with the secure blitter) overrides it;
+    them, and place_below() is pass_below() with a Placement for each
+    Element. Their defaults are a sink that cannot: place_below() shows
+    elements whose placements are all the default one through pass_below(),
+    and nothing otherwise. The nested Wayland output (4002, 4003), which hands
+    buffers on as they are, is not touched. A sink that converts the buffer
+    for a plane of its own (KMS, with the secure blitter) overrides both;
   - MIR_GRAPHICS_CLIENT_BUFFER_PASSTHROUGH_PLACEMENT for users of the header
     that build against either.
  .
  Element::position is now described as what it always was: pixels of the
  sink's own image.
  .
- Header only. Element's size changes: Mir's platform modules and qtmir must
- be built against the same header.
+ Header only. Element and pass_below() are as they were, and the two new
+ virtual functions are the last ones: what was built against the header
+ before (qtmir) works with this one, as with dmabuf_description() in 4006.
+ The other way round does not hold: a qtmir built against this header calls
+ can_place(), which a Mir without the patch does not have.
 Author: lexia lim <limlexia@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-02
 ---
 --- a/include/platform/mir/graphics/client_buffer_passthrough.h
 +++ b/include/platform/mir/graphics/client_buffer_passthrough.h
-@@ -20,6 +20,12 @@
+@@ -20,6 +20,11 @@
  #include <mir/graphics/platform.h>
  #include <mir/geometry/rectangle.h>
  
 +/**
-+ * ClientBufferPassthroughSink::Element has source, mirrored and rotation, and
-+ * the sink says whether it honours them (can_place()).
++ * ClientBufferPassthroughSink has Placement, can_place() and place_below().
 + */
 +#define MIR_GRAPHICS_CLIENT_BUFFER_PASSTHROUGH_PLACEMENT 1
 +
  #include <cstdint>
  #include <memory>
  #include <vector>
-@@ -96,11 +102,45 @@ public:
+@@ -136,16 +141,82 @@ public:
      {
          /** Must be a ClientBufferPassthrough buffer; kept until the host is done with it. */
          std::shared_ptr<Buffer> buffer;
@@ -50,12 +53,23 @@ Last-Update: 2026-12-02
 +         * (the frame given to set_next_image(), its top left at 0,0).
 +         */
          geometry::Rectangle position;
+     };
+ 
+     /**
+      * With the next post(): shows these, lowest first, below the sink's own
+      * content, and nothing else. Returns false, and shows none, if it cannot
+-     * show them all.
++     * show them all. Each buffer is shown whole and upright, scaled to fill
++     * its position.
+      */
+     virtual auto pass_below(std::vector<Element> const& elements) -> bool = 0;
 +
-+        /*
-+         * The rest only for a sink that can_place(); another sink is given
-+         * the defaults (the whole buffer, upright).
-+         */
-+
++    /**
++     * How an Element's buffer is placed in its position, for a sink that
++     * can_place(). The defaults are what pass_below() does.
++     */
++    struct Placement
++    {
 +        /**
 +         * The part of the buffer to show, in buffer pixels (before mirrored
 +         * and rotation); empty, the default: all of it.
@@ -70,13 +84,19 @@ Last-Update: 2026-12-02
 +         * corner and source's width runs down position's height.
 +         */
 +        int rotation{0};
-     };
- 
-     /**
-+     * Whether pass_below() honours Element's source, mirrored and rotation
++    };
++
++    /*
++     * The two below came after pass_below(): the last virtual functions,
++     * with defaults, and Element is as it was. A user built against the
++     * header without them (an earlier qtmir) keeps working with this one,
++     * and a sink that does not override them need not change.
++     */
++
++    /**
++     * Whether place_below() honours Placements other than the default one
 +     * (a display that converts the buffer for its plane can; a nested output,
 +     * which hands the buffer on as it is, shows whole upright buffers only).
-+     * Elements that need them must not be given to a sink that cannot.
 +     */
 +    virtual auto can_place() const -> bool
 +    {
@@ -84,6 +104,27 @@ Last-Update: 2026-12-02
 +    }
 +
 +    /**
-      * With the next post(): shows these, lowest first, below the sink's own
-      * content, and nothing else. Returns false, and shows none, if it cannot
-      * show them all.
++     * pass_below(), with placements[i] saying how elements[i] is placed (as
++     * many of one as of the other). For a sink that can_place(); this one,
++     * which cannot, shows them when every Placement is the default one, and
++     * otherwise shows none and returns false.
++     */
++    virtual auto place_below(std::vector<Element> const& elements, std::vector<Placement> const& placements) -> bool
++    {
++        auto plain = placements.size() == elements.size();
++        for (auto const& placement : placements)
++        {
++            auto const whole =
++                !(placement.source.size.width.as_value() > 0) || !(placement.source.size.height.as_value() > 0);
++            plain = plain && whole && !placement.mirrored && placement.rotation == 0;
++        }
++        if (plain)
++        {
++            return pass_below(elements);
++        }
++        pass_below({});
++        return false;
++    }
+ };
+ }
+ }

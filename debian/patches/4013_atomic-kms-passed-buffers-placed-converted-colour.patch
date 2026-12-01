@@ -4,11 +4,12 @@ Description: atomic-kms: passed client buffers placed as the shell placed them
  picture is in a 1920x1088 buffer), turns its scene when the device is held
  another way, and the display hardware may read neither the decoder's format
  nor scale: the device's secure blitter has to make the picture for the
- plane. With the placement of 4012 (ClientBufferPassthroughSink::Element's
- source, mirrored and rotation, and can_place()):
+ plane. With the placement of 4012 (ClientBufferPassthroughSink::Placement:
+ source, mirrored and rotation; can_place() and place_below()):
  .
-  - The sink says can_place(). The element is cut to the output and the cut
-    is taken to the source through the mirroring and the quarter turns
+  - The sink says can_place() and implements place_below(); pass_below() is
+    that with default placements. The element is cut to the output and the
+    cut is taken to the source through the mirroring and the quarter turns
     (place_underlay()).
   - Without a converter the source rectangle is the plane's SRC_*, and a
     mirrored or turned buffer is refused (the hole stays black).
@@ -349,13 +350,13 @@ Last-Update: 2026-12-02
      bool consumed{false};
  };
  
-@@ -546,6 +593,15 @@ public:
+@@ -546,18 +593,37 @@ public:
      {
      }
  
 +    /* A part of the buffer always (the plane's source rectangle, or the
 +     * converter's); mirrored or turned with a converter. What cannot be
-+     * placed after all is refused by pass_below(), buffer by buffer.
++     * placed after all is refused by place_below(), buffer by buffer.
 +     */
 +    auto can_place() const -> bool override
 +    {
@@ -364,10 +365,25 @@ Last-Update: 2026-12-02
 +
      auto pass_below(std::vector<Element> const& elements) -> bool override
      {
-         return sink.pass_below(elements);
-@@ -558,6 +614,9 @@ private:
- auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const& element)
-     -> std::shared_ptr<BufferBelow>
+-        return sink.pass_below(elements);
++        return sink.place_below(elements, std::vector<Placement>(elements.size()));
++    }
++
++    auto place_below(std::vector<Element> const& elements, std::vector<Placement> const& placements)
++        -> bool override
++    {
++        return sink.place_below(elements, placements);
+     }
+ 
+ private:
+     DisplaySink& sink;
+ };
+ 
+-auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const& element)
+-    -> std::shared_ptr<BufferBelow>
++auto mga::DisplaySink::prepare_below(
++    ClientBufferPassthroughSink::Element const& element,
++    ClientBufferPassthroughSink::Placement const& how) -> std::shared_ptr<BufferBelow>
  {
 +    /* A kind of buffer and place found not to work is left alone for this many requests */
 +    static constexpr int skips_after_refusal{60};
@@ -375,7 +391,7 @@ Last-Update: 2026-12-02
      auto const passthrough = element.buffer
          ? dynamic_cast<ClientBufferPassthrough*>(element.buffer->native_buffer_base())
          : nullptr;
-@@ -568,12 +627,17 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -568,12 +634,17 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
      if (!source || source->planes.empty())
          return nullptr;
  
@@ -390,11 +406,11 @@ Last-Update: 2026-12-02
 +    if (source->y_inverted)
 +        return nullptr;
 +
-+    PlaceAsked const asked{element.position, element.source, element.mirrored, element.rotation};
++    PlaceAsked const asked{element.position, how.source, how.mirrored, how.rotation};
  
      std::shared_ptr<BufferBelow> shown;
      std::shared_ptr<FBHandle const> test_fb;
-@@ -585,56 +649,96 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -585,56 +656,96 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
          tested = tested_below;
      }
      // The buffer that is on screen, where it is: nothing to make
@@ -409,9 +425,9 @@ Last-Update: 2026-12-02
 +    auto const placement = place_underlay(
 +        source_size,
 +        element.position,
-+        element.source,
-+        element.mirrored,
-+        element.rotation,
++        how.source,
++        how.mirrored,
++        how.rotation,
 +        output->size());
 +    if (!placement)
 +        return nullptr;
@@ -504,7 +520,7 @@ Last-Update: 2026-12-02
      below->format = description->format;
      below->size = size;
  
-@@ -646,7 +750,7 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -646,7 +757,7 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
          tested && shown &&
          shown->format == below->format &&
          shown->size == below->size &&
@@ -513,7 +529,7 @@ Last-Update: 2026-12-02
      if (!like_shown && !output->test_underlay(*test_fb, below->placement))
      {
          if (!logged_below_failure)
-@@ -658,12 +762,12 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -658,20 +769,24 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
                  mg::DRMFormat{below->format}.name(),
                  description->width,
                  description->height,
@@ -531,7 +547,21 @@ Last-Update: 2026-12-02
      }
      return below;
  }
-@@ -699,8 +803,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
+ 
+-auto mga::DisplaySink::pass_below(std::vector<ClientBufferPassthroughSink::Element> const& elements) -> bool
++auto mga::DisplaySink::place_below(
++    std::vector<ClientBufferPassthroughSink::Element> const& elements,
++    std::vector<ClientBufferPassthroughSink::Placement> const& placements) -> bool
+ {
+     // One plane below: one buffer
+-    auto below = elements.size() == 1 ? prepare_below(elements[0]) : nullptr;
++    auto below = (elements.size() == 1 && placements.size() == 1)
++        ? prepare_below(elements[0], placements[0])
++        : nullptr;
+     auto const shows_them_all = elements.empty() || below;
+ 
+     std::lock_guard lock{passthrough_mutex};
+@@ -699,8 +814,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
      }
  
      /* The frame goes alone, then, its hole empty (black). The client still
@@ -552,15 +582,37 @@ Last-Update: 2026-12-02
          below->consumed = true;
 --- a/src/platforms/atomic-kms/server/kms/display_sink.h
 +++ b/src/platforms/atomic-kms/server/kms/display_sink.h
-@@ -127,6 +127,7 @@ private:
+@@ -112,11 +112,14 @@ public:
+     auto gbm_device() const -> std::shared_ptr<struct gbm_device>;
+ 
+     /**
+-     * ClientBufferPassthroughSink::pass_below() of this sink: with the next
++     * ClientBufferPassthroughSink::place_below() of this sink: with the next
+      * post(), one client buffer on the plane below the one this sink's own
+-     * content is on, in the same atomic commit.
++     * content is on, in the same atomic commit. (pass_below() is this with
++     * default placements.)
+      */
+-    auto pass_below(std::vector<ClientBufferPassthroughSink::Element> const& elements) -> bool;
++    auto place_below(
++        std::vector<ClientBufferPassthroughSink::Element> const& elements,
++        std::vector<ClientBufferPassthroughSink::Placement> const& placements) -> bool;
+ 
+ protected:
+     auto maybe_create_allocator(DisplayAllocator::Tag const& type_tag) -> DisplayAllocator* override;
+@@ -127,7 +130,10 @@ private:
      class PassthroughAllocator;
      /* A client buffer as a framebuffer for the plane below */
      struct BufferBelow;
+-    auto prepare_below(ClientBufferPassthroughSink::Element const& element) -> std::shared_ptr<BufferBelow>;
 +    struct RefusedBelow;
-     auto prepare_below(ClientBufferPassthroughSink::Element const& element) -> std::shared_ptr<BufferBelow>;
++    auto prepare_below(
++        ClientBufferPassthroughSink::Element const& element,
++        ClientBufferPassthroughSink::Placement const& how) -> std::shared_ptr<BufferBelow>;
      /* In post(): the flip of scheduled_fb with the buffer passed for it, if there is one and it works */
      auto flip_with_buffer_below() -> std::shared_ptr<BufferBelow>;
-@@ -166,6 +167,7 @@ private:
+     void buffer_below_shown(std::shared_ptr<BufferBelow> const& below);
+@@ -166,6 +172,7 @@ private:
      std::shared_ptr<FBHandle const> content_fb;   //< A copy of visible_fb, to test commits with
      bool tested_below{false};                     //< The buffer on screen passed a test: the like need none
      bool logged_below_failure{false};
@@ -1229,7 +1281,7 @@ Last-Update: 2026-12-02
      NiceMock<mtd::MockDRM> mock_drm;
      NiceMock<mtd::MockGBM> mock_gbm;
      int const drm_fd{open("/dev/dri/card0", 0, 0)};
-@@ -232,6 +296,31 @@ struct AtomicDisplaySinkPassthrough : Test
+@@ -232,6 +296,33 @@ struct AtomicDisplaySinkPassthrough : Test
      std::shared_ptr<StubProtectedBuffer> const video{
          std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 23)};
      geom::Rectangle const place{{100, 200}, {1280, 720}};
@@ -1243,25 +1295,27 @@ Last-Update: 2026-12-02
 +        return buffer;
 +    }
 +
-+    static auto element(
-+        std::shared_ptr<mg::Buffer> buffer,
-+        geom::Rectangle const& position,
-+        geom::RectangleD const& source = {},
-+        bool mirrored = false,
-+        int rotation = 0) -> mg::ClientBufferPassthroughSink::Element
++    using Placement = mg::ClientBufferPassthroughSink::Placement;
++
++    static auto element(std::shared_ptr<mg::Buffer> buffer, geom::Rectangle const& position)
++        -> std::vector<mg::ClientBufferPassthroughSink::Element>
 +    {
-+        mg::ClientBufferPassthroughSink::Element result;
-+        result.buffer = std::move(buffer);
-+        result.position = position;
++        return {{std::move(buffer), position}};
++    }
++
++    static auto placed(geom::RectangleD const& source = {}, bool mirrored = false, int rotation = 0)
++        -> std::vector<Placement>
++    {
++        Placement result;
 +        result.source = source;
 +        result.mirrored = mirrored;
 +        result.rotation = rotation;
-+        return result;
++        return {result};
 +    }
  };
  }
  
-@@ -612,3 +701,318 @@ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
+@@ -612,3 +703,333 @@ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
      sink.reset();
      Mock::VerifyAndClearExpectations(&mock_drm);
  }
@@ -1280,7 +1334,7 @@ Last-Update: 2026-12-02
 +    mga::Underlay shown{};
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(DoAll(SaveArg<1>(&shown), Return(true)));
 +
-+    EXPECT_TRUE(passthrough->pass_below({element(video, {{100, 200}, {1280, 704}}, {{0, 1.5}, {1280, 704}})}));
++    EXPECT_TRUE(passthrough->place_below(element(video, {{100, 200}, {1280, 704}}), placed({{0, 1.5}, {1280, 704}})));
 +
 +    EXPECT_THAT(shown.src_x, Eq(0u));
 +    EXPECT_THAT(shown.src_y, Eq((1u << 16) + 0x8000u));
@@ -1296,13 +1350,13 @@ Last-Update: 2026-12-02
 +TEST_F(AtomicDisplaySinkPassthrough, a_buffer_shown_with_another_source_rectangle_is_placed_anew)
 +{
 +    auto const [sink, passthrough] = make_passthrough_sink();
-+    ASSERT_TRUE(passthrough->pass_below({element(video, place)}));
++    ASSERT_TRUE(passthrough->place_below(element(video, place), placed()));
 +    post_frame(*sink, 2);
 +
 +    mga::Underlay shown{};
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(DoAll(SaveArg<1>(&shown), Return(true)));
 +
-+    EXPECT_TRUE(passthrough->pass_below({element(video, place, {{0, 0}, {640, 360}})}));
++    EXPECT_TRUE(passthrough->place_below(element(video, place), placed({{0, 0}, {640, 360}})));
 +
 +    EXPECT_THAT(shown.src_w, Eq(640u << 16));
 +    EXPECT_THAT(shown.src_h, Eq(360u << 16));
@@ -1316,10 +1370,10 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
 +    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
 +
-+    EXPECT_FALSE(passthrough->pass_below({element(video, {{0, 0}, {720, 1280}}, {}, false, 90)}));
-+    EXPECT_FALSE(passthrough->pass_below({element(video, place, {}, true, 0)}));
++    EXPECT_FALSE(passthrough->place_below(element(video, {{0, 0}, {720, 1280}}), placed({}, false, 90)));
++    EXPECT_FALSE(passthrough->place_below(element(video, place), placed({}, true, 0)));
 +    // Nor by anything but quarter turns, with or without a converter
-+    EXPECT_FALSE(passthrough->pass_below({element(video, place, {}, false, 30)}));
++    EXPECT_FALSE(passthrough->place_below(element(video, place), placed({}, false, 30)));
 +}
 +
 +TEST_F(AtomicDisplaySinkPassthrough, what_the_kernel_refused_is_not_made_again_for_a_while)
@@ -1327,7 +1381,7 @@ Last-Update: 2026-12-02
 +    auto const [sink, passthrough] = make_passthrough_sink();
 +
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(false));
-+    EXPECT_FALSE(passthrough->pass_below({element(video, place)}));
++    EXPECT_FALSE(passthrough->place_below(element(video, place), placed()));
 +    Mock::VerifyAndClearExpectations(output.get());
 +
 +    // The next frames of the video, each a new buffer of the same kind in the same place
@@ -1337,7 +1391,7 @@ Last-Update: 2026-12-02
 +    for (int i = 0; i != 60; ++i)
 +    {
 +        auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
-+        EXPECT_FALSE(passthrough->pass_below({element(next, place)}));
++        EXPECT_FALSE(passthrough->place_below(element(next, place), placed()));
 +    }
 +    Mock::VerifyAndClearExpectations(output.get());
 +    Mock::VerifyAndClearExpectations(&mock_drm);
@@ -1345,7 +1399,7 @@ Last-Update: 2026-12-02
 +    // Then it is tried again: what stood in the way may be gone
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(true));
 +    auto const later = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 25);
-+    EXPECT_TRUE(passthrough->pass_below({element(later, place)}));
++    EXPECT_TRUE(passthrough->place_below(element(later, place), placed()));
 +}
 +
 +TEST_F(AtomicDisplaySinkPassthrough, a_refusal_is_for_that_kind_of_buffer_in_that_place_only)
@@ -1353,13 +1407,13 @@ Last-Update: 2026-12-02
 +    auto const [sink, passthrough] = make_passthrough_sink();
 +
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(false));
-+    EXPECT_FALSE(passthrough->pass_below({element(video, place)}));
++    EXPECT_FALSE(passthrough->place_below(element(video, place), placed()));
 +    Mock::VerifyAndClearExpectations(output.get());
 +
 +    // Moved: asked about again at once
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(true));
 +    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
-+    EXPECT_TRUE(passthrough->pass_below({element(next, {{0, 0}, {1280, 720}})}));
++    EXPECT_TRUE(passthrough->place_below(element(next, {{0, 0}, {1280, 720}}), placed()));
 +}
 +
 +TEST_F(AtomicDisplaySinkPassthrough, a_converter_makes_the_buffer_for_the_plane)
@@ -1380,7 +1434,7 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(drm_fd, 29, _)).Times(0);
 +
 +    // 1920x1080 of the buffer's 1920x1088, at 1280x720
-+    EXPECT_TRUE(passthrough->pass_below({element(decoded, place, {{0, 0}, {1920, 1080}})}));
++    EXPECT_TRUE(passthrough->place_below(element(decoded, place), placed({{0, 0}, {1920, 1080}})));
 +
 +    EXPECT_THAT(module.converts, Eq(1));
 +    EXPECT_THAT(module.request.source.format, Eq(uint32_t{DRM_FORMAT_NV12}));
@@ -1446,7 +1500,7 @@ Last-Update: 2026-12-02
 +
 +    // The device held on its side: the picture turned a quarter, taller than the screen by 720 rows
 +    EXPECT_TRUE(
-+        passthrough->pass_below({element(decoded, {{0, 0}, {1080, 1920}}, {{0, 0}, {1920, 1080}}, false, 90)}));
++        passthrough->place_below(element(decoded, {{0, 0}, {1080, 1920}}), placed({{0, 0}, {1920, 1080}}, false, 90)));
 +
 +    // The rows off the bottom of the screen are the right of the picture
 +    EXPECT_THAT(module.request.crop_x, Eq(0u));
@@ -1481,7 +1535,7 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(DoAll(SaveArg<1>(&tested), Return(true)));
 +    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).WillOnce(DoAll(SaveArg<1>(&flipped), Return(true)));
 +
-+    ASSERT_TRUE(passthrough->pass_below({element(make_decoder_buffer(), place)}));
++    ASSERT_TRUE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
 +    post_frame(*sink, 2);
 +
 +    EXPECT_THAT(tested.in_fence_fd, Eq(fds[1]));
@@ -1499,13 +1553,13 @@ Last-Update: 2026-12-02
 +
 +    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(drm_fd, 23, _));
 +    EXPECT_CALL(*output, test_underlay(_, IsUnderlay(55, 100, 200, 1280, 720))).WillOnce(Return(true));
-+    EXPECT_TRUE(passthrough->pass_below({element(video, place)}));
++    EXPECT_TRUE(passthrough->place_below(element(video, place), placed()));
 +    Mock::VerifyAndClearExpectations(output.get());
 +    Mock::VerifyAndClearExpectations(&mock_drm);
 +
 +    // But not turned: the plane cannot, and the converter did not
 +    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
-+    EXPECT_FALSE(passthrough->pass_below({element(video, {{0, 0}, {720, 1280}}, {}, false, 270)}));
++    EXPECT_FALSE(passthrough->place_below(element(video, {{0, 0}, {720, 1280}}), placed({}, false, 270)));
 +    EXPECT_THAT(module.released, IsEmpty());
 +}
 +
@@ -1519,15 +1573,15 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
 +    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
 +
-+    EXPECT_FALSE(passthrough->pass_below({element(make_decoder_buffer(), place)}));
++    EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
 +    EXPECT_THAT(module.converts, Eq(1));
 +    for (int i = 0; i != 60; ++i)
 +    {
-+        EXPECT_FALSE(passthrough->pass_below({element(make_decoder_buffer(), place)}));
++        EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
 +    }
 +    EXPECT_THAT(module.converts, Eq(1));
 +
-+    EXPECT_FALSE(passthrough->pass_below({element(make_decoder_buffer(), place)}));
++    EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
 +    EXPECT_THAT(module.converts, Eq(2));
 +}
 +
@@ -1540,7 +1594,7 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(false));
 +    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
 +
-+    EXPECT_FALSE(passthrough->pass_below({element(make_decoder_buffer(), place)}));
++    EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
 +
 +    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
 +}
@@ -1548,7 +1602,7 @@ Last-Update: 2026-12-02
 +TEST_F(AtomicDisplaySinkPassthrough, a_new_buffer_whose_flip_failed_is_not_tried_with_the_next_frames)
 +{
 +    auto const [sink, passthrough] = make_passthrough_sink();
-+    ASSERT_TRUE(passthrough->pass_below({element(video, place)}));
++    ASSERT_TRUE(passthrough->place_below(element(video, place), placed()));
 +
 +    // As when the buffer's fence did not signal in time
 +    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(2), _)).WillOnce(Return(false));
@@ -1562,7 +1616,7 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
 +    EXPECT_CALL(*output, page_flip(IsFramebuffer(3))).WillOnce(Return(true));
 +    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
-+    EXPECT_FALSE(passthrough->pass_below({element(next, place)}));
++    EXPECT_FALSE(passthrough->place_below(element(next, place), placed()));
 +    post_frame(*sink, 3);
 +    Mock::VerifyAndClearExpectations(output.get());
 +    Mock::VerifyAndClearExpectations(&mock_drm);
@@ -1571,14 +1625,29 @@ Last-Update: 2026-12-02
 +TEST_F(AtomicDisplaySinkPassthrough, a_frame_that_needed_a_modeset_does_not_count_against_the_buffer)
 +{
 +    auto const [sink, passthrough] = make_passthrough_sink();
-+    ASSERT_TRUE(passthrough->pass_below({element(video, place)}));
++    ASSERT_TRUE(passthrough->place_below(element(video, place), placed()));
 +    sink->schedule_set_crtc();
 +    post_frame(*sink, 2);
 +    Mock::VerifyAndClearExpectations(output.get());
 +
 +    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(true));
 +    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
-+    EXPECT_TRUE(passthrough->pass_below({element(next, place)}));
++    EXPECT_TRUE(passthrough->place_below(element(next, place), placed()));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_placement_is_needed_for_each_element)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++
++    EXPECT_FALSE(passthrough->place_below(element(video, place), {}));
++    auto two = placed();
++    two.push_back({});
++    EXPECT_FALSE(passthrough->place_below(element(video, place), two));
++    // Nothing to show is no failure
++    EXPECT_TRUE(passthrough->place_below({}, {}));
 +}
 --- a/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
 +++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp

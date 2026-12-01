@@ -25,10 +25,11 @@ mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro9) res
     as external-only (a decoder's NV12, MediaTek's 16x32 tiles on panfrost)
     offer mir::graphics::gl::ExternalImageTexture, for qtmir's
     samplerExternalOES node.
-  * debian/patches/4012: ClientBufferPassthroughSink::Element gains source,
-    mirrored and rotation, and the sink says whether it can_place() them
-    (MIR_GRAPHICS_CLIENT_BUFFER_PASSTHROUGH_PLACEMENT). Element's size
-    changes: qtmir has to be rebuilt against this Mir.
+  * debian/patches/4012: ClientBufferPassthroughSink::Placement (source,
+    mirrored, rotation), given beside each element to place_below() by a
+    shell whose sink says can_place()
+    (MIR_GRAPHICS_CLIENT_BUFFER_PASSTHROUGH_PLACEMENT). Element and
+    pass_below() are as they were.
   * debian/patches/4013: the atomic-kms sink places passed buffers as the
     shell does: a part of the buffer (the plane's source rectangle), and,
     through the converter module, mirrored or turned by quarter turns and
