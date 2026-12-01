@@ -1,3 +1,25 @@
+mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro10) resolute; urgency=medium
+
+  * debian/patches/4006: a dma-buf whose exporter cannot be read (Mir out of
+    file descriptors or memory, no /proc) is not taken for unprotected:
+    dmabuf_protection() says "unknown", and is_protected_dmabuf() keeps such
+    a buffer from EGL like a protected one.
+  * debian/patches/4013: of a protected buffer's conversion every dma-buf
+    must be memory of a secure heap (read from the kernel for every result);
+    anything else is given back to the converter and goes on no plane.
+  * debian/patches/4013: a buffer whose fence has not signalled when its
+    frame goes out is kept for a later frame, and that frame shows the
+    picture before it (the buffer kept from the frame before, or the one on
+    screen again) instead of a black area; the wait is a part of a frame, in
+    the sink. One failed flip keeps the buffer for the next frame as well.
+    The 60 request back-off is left for converter errors, refused test
+    commits, three failed flips of one buffer and 60 frames running without
+    a buffer complete. The first frame of a new sink takes a buffer
+    untested. A framebuffer is not removed while no commit took it off its
+    plane.
+
+ -- lexia lim <limlexia@gmail.com>  Wed, 02 Dec 2026 08:55:00 +0900
+
 mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro9) resolute; urgency=medium
 
   * Protected video (a secure decoder's output, Widevine L1) with Mir on the
