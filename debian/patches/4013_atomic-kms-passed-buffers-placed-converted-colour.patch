@@ -19,13 +19,34 @@ Description: atomic-kms: passed client buffers placed as the shell placed them
     at the destination. The module's interface (ABI 2) also returns how a
     YCbCr result is encoded; the plane's COLOR_ENCODING and COLOR_RANGE are
     set from it, and put back when the plane shows something else.
-  - A buffer's fence is waited for before the commit, for 100ms at most, and
-    the frame goes alone when it has not signalled: the kernel waits for
-    IN_FENCE_FD without end. The fence still goes to IN_FENCE_FD.
-  - What did not work (the converter failed, the kernel refused the test or
-    the commit, the fence did not signal) is remembered by the kind of buffer
-    and its place, and not converted and tried again for the next 60
-    requests: a video is a new buffer with every frame.
+  - A buffer that is late is not a buffer that is refused. The converter's
+    fence is waited for in the sink, for a part of a frame (the kernel would
+    wait for IN_FENCE_FD without end, the screen with it). A buffer that is
+    not complete by then is kept, and the frame goes with the picture before
+    it, as a hardware composer's does: the buffer passed for the frame
+    before if that is complete by now, else the one on screen again; the
+    late one goes up with a later frame (passed again, it is the buffer that
+    was made, not another conversion). A blitter that takes longer than a
+    frame so shows every buffer, a frame later. At most three results are
+    held: on screen, waiting, newest. A buffer incomplete for more than
+    100ms no longer keeps newer ones waiting behind it. A fence that has
+    signalled still goes to IN_FENCE_FD.
+  - One flip that fails is not a refusal either: the buffer is tried with
+    the next frame, the picture before it staying up if the kernel takes
+    that. The third failed flip of a buffer is, and so is the first of a
+    buffer no test commit was made for.
+  - What does not work for a reason the next buffer has too (the converter
+    failed or gave something unusable, the kernel refused the test, no
+    framebuffer; three failed flips; no buffer complete and flipped for 60
+    frames running) is remembered by the kind of buffer and its place, and
+    not converted and tried again for the next 60 requests: a video is a new
+    buffer with every frame.
+  - The first frame of a new sink (the output just configured, or switched
+    on again) has no frame to make a test commit with: a buffer passed for
+    it is taken untested, and its flip is the test.
+  - A framebuffer stays while no commit took it off the plane (the flip and
+    the modeset both failed): removing one that is in use makes the kernel
+    switch the plane, or the CRTC, off.
   - The converter is not trusted to keep protected content in protected
     memory. Of a protected buffer's result Mir reads who exported each
     dma-buf (dmabuf_protection(), for every result), and one that is not
@@ -120,7 +141,7 @@ Last-Update: 2026-12-02
      /* DRM formats the plane takes, as the kernel lists them */
      uint32_t num_formats;
      uint32_t const* formats;
-@@ -87,13 +120,20 @@ struct mir_protected_buffer_request
+@@ -87,13 +120,23 @@ struct mir_protected_buffer_request
  
  struct mir_protected_buffer_result
  {
@@ -132,7 +153,11 @@ Last-Update: 2026-12-02
 +     */
      struct mir_protected_buffer buffer;
      /* -1, or a sync file that signals when the buffer's content is complete.
-      * Mir takes it over (and closes it). */
+-     * Mir takes it over (and closes it). */
++     * Mir takes it over (and closes it). A result that is not complete when
++     * its frame goes out is kept and shown with a later frame, the picture
++     * before it staying on screen until then; Mir holds up to three results
++     * at a time (on screen, waiting to be complete, and the newest). */
      int32_t fence_fd;
      /* The module's name for this result, given back to release() */
      uint64_t cookie;
@@ -142,6 +167,22 @@ Last-Update: 2026-12-02
  };
  
  struct mir_protected_buffer_converter
+@@ -112,7 +155,14 @@ struct mir_protected_buffer_converter
+         struct mir_protected_buffer_request const* request,
+         struct mir_protected_buffer_result* result);
+ 
+-    /* A result of convert() is off the screen and Mir has let go of it */
++    /*
++     * A result of convert() is off the screen and Mir has let go of it. That
++     * can be a result that never was on screen (a later one was complete
++     * first, or the video went away). The release of the last result held is
++     * not the end of the video: while it plays, the next convert() follows
++     * within a frame or so, and whatever the module set up for the stream is
++     * better kept for a while than closed at once.
++     */
+     void (*release)(void* self, uint64_t cookie);
+ 
+     /* May be null */
 --- a/src/platforms/atomic-kms/server/kms/atomic_kms_output.cpp
 +++ b/src/platforms/atomic-kms/server/kms/atomic_kms_output.cpp
 @@ -27,7 +27,9 @@
@@ -213,7 +254,7 @@ Last-Update: 2026-12-02
          mir::log_info(
              "Output %s: client buffers can be shown on plane %u, below its content on plane %u",
              mgk::connector_name(conf.connector).c_str(),
-@@ -727,22 +767,48 @@ bool mga::AtomicKMSOutput::commit_with_underlay(
+@@ -727,22 +767,52 @@ bool mga::AtomicKMSOutput::commit_with_underlay(
      update.add_property(below, "CRTC_H", underlay.crtc_h);
      update.add_property(below, "CRTC_ID", crtc_id);
      update.add_property(below, "FB_ID", underlay.fb_id);
@@ -240,10 +281,14 @@ Last-Update: 2026-12-02
      {
 -        if (below.has_property("IN_FENCE_FD"))
 +        /* The kernel waits for a plane's IN_FENCE_FD for as long as it takes,
-+         * and a blitter that never finishes must not take the screen with it:
-+         * wait here first, for no longer than a few frames, and leave the
-+         * buffer out of this frame if it is not complete by then. (A plane
-+         * without the property has nothing else waiting for it anyway.)
++         * and a blitter that never finishes must not take the screen with it.
++         * The sink gives this only buffers whose fence has signalled (one
++         * that is late waits there for a later frame, the picture before it
++         * staying up: DisplaySink::flip_with_buffer_below()), so this wait
++         * returns at once. It is the guard behind that, for any other
++         * caller: no longer than a few frames, and the commit is not made
++         * with a buffer that is not complete by then. (A plane without the
++         * property has nothing else waiting for it anyway.)
 +         */
 +        pollfd fence{underlay.in_fence_fd, POLLIN, 0};
 +        int ready;
@@ -304,7 +349,79 @@ Last-Update: 2026-12-02
      struct Configuration
 --- a/src/platforms/atomic-kms/server/kms/display_buffer.cpp
 +++ b/src/platforms/atomic-kms/server/kms/display_buffer.cpp
-@@ -418,6 +418,24 @@ auto const drm_format_mod_invalid = DRM_FORMAT_MOD_INVALID;
+@@ -45,6 +45,7 @@
+ #include <memory>
+ #include <stdexcept>
+ #include <chrono>
++#include <poll.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ 
+@@ -145,7 +146,7 @@ void mga::DisplaySink::for_each_display_sink(std::function<void(graphics::Displa
+     f(*this);
+ }
+ 
+-void mga::DisplaySink::set_crtc(FBHandle const& forced_frame)
++bool mga::DisplaySink::set_crtc(FBHandle const& forced_frame)
+ {
+     /*
+      * Note that failure to set the CRTC is not a fatal error. This can
+@@ -155,9 +156,13 @@ void mga::DisplaySink::set_crtc(FBHandle const& forced_frame)
+      * errors, and it's not fatal.
+      */
+     if (!output->set_crtc(forced_frame))
++    {
+         mir::log_error("Failed to set DRM CRTC. "
+             "Screen contents may be incomplete. "
+             "Try plugging the monitor in again.");
++        return false;
++    }
++    return true;
+ }
+ 
+ void mga::DisplaySink::post()
+@@ -180,13 +185,20 @@ void mga::DisplaySink::post()
+      * to do here, and no lock taken, until pass-through was asked for.)
+      */
+     auto const below = passthrough_offered ? flip_with_buffer_below() : nullptr;
++    /* Whether this frame reached the screen (and with it, what is on the plane below changed) */
++    bool committed = below != nullptr;
+ 
+     /*
+      * Try to schedule a page flip as first preference to avoid tearing.
+      * We wait synchronously for this to complete.
+      */
+-    if (!below && !needs_set_crtc && !output->page_flip(*scheduled_fb))
+-        needs_set_crtc = true;
++    if (!below && !needs_set_crtc)
++    {
++        if (output->page_flip(*scheduled_fb))
++            committed = true;
++        else
++            needs_set_crtc = true;
++    }
+ 
+     /*
+      * Fallback blitting: Not pretty, since it may tear. VirtualBox seems
+@@ -194,7 +206,7 @@ void mga::DisplaySink::post()
+      */
+     if (needs_set_crtc)
+     {
+-        set_crtc(*scheduled_fb);
++        committed = set_crtc(*scheduled_fb);
+         // SetCrtc is immediate, so the FB is now visible and we have nothing pending
+ 
+         needs_set_crtc = false;
+@@ -204,7 +216,7 @@ void mga::DisplaySink::post()
+     scheduled_fb = nullptr;
+ 
+     if (passthrough_offered)
+-        buffer_below_shown(below);
++        buffer_below_shown(below, committed);
+ 
+     using namespace std::chrono_literals;  // For operator""ms()
+ 
+@@ -418,6 +430,24 @@ auto const drm_format_mod_invalid = DRM_FORMAT_MOD_INVALID;
  auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufDescription const& buffer)
      -> std::shared_ptr<uint32_t>
  {
@@ -329,7 +446,7 @@ Last-Update: 2026-12-02
      if (buffer.planes.empty() || buffer.planes.size() > MAX_PLANES)
      {
          return {};
-@@ -446,7 +464,7 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
+@@ -446,7 +476,7 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
      {
          if (auto const err = drmPrimeFDToHandle(drm_fd, buffer.planes[i].fd, &handles[i]))
          {
@@ -338,7 +455,7 @@ Last-Update: 2026-12-02
              handles[i] = 0;
              close_handles();
              return {};
-@@ -511,13 +529,58 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
+@@ -511,13 +541,63 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
  
      if (ret)
      {
@@ -373,11 +490,16 @@ Last-Update: 2026-12-02
 +}
 +
 +/*
-+ * What was last asked for in vain (the kernel would not take it on the
-+ * planes, it could not be made a framebuffer, or its flip failed): buffers
-+ * of the same kind for the same place are not converted and tried again for
-+ * a while. A video is a new buffer every frame, and each try costs a
-+ * conversion, or, with a blitter that does not finish, a wait.
++ * What was last asked for in vain, for a reason that the next buffer like it
++ * has too (the kernel would not take it on the planes, it could not be made a
++ * framebuffer, the converter failed or gave something unusable; or, in
++ * post(), flips of it failed several times running, or buffers stayed
++ * incomplete for a second): buffers of the same kind for the same place are
++ * not converted and tried again for a while. A video is a new buffer every
++ * frame, and each try costs a conversion.
++ *
++ * A buffer that is merely not complete when its frame goes out, or one flip
++ * of it that fails, is not such a reason: see flip_with_buffer_below().
 + */
 +struct mga::DisplaySink::RefusedBelow
 +{
@@ -398,7 +520,7 @@ Last-Update: 2026-12-02
  /*
   * Members in the order they must outlive each other: the framebuffer goes
   * first, then what it was made of.
-@@ -530,11 +593,13 @@ struct mga::DisplaySink::BufferBelow
+@@ -530,14 +610,39 @@ struct mga::DisplaySink::BufferBelow
      std::shared_ptr<void> converted;
      mir::Fd fence;
      std::shared_ptr<uint32_t> fb;
@@ -411,9 +533,35 @@ Last-Update: 2026-12-02
 +    /* What to remember if this does not go on the planes after all */
 +    RefusedBelow if_refused;
      bool consumed{false};
++    /* The kernel took a commit like it (a test, or a flip): flips of it are expected to work */
++    bool tested{false};
++    /* Flips of it that failed */
++    int failed_flips{0};
++    std::chrono::steady_clock::time_point const prepared{std::chrono::steady_clock::now()};
  };
  
-@@ -546,18 +611,37 @@ public:
++namespace
++{
++/* Whether a sync file has signalled, waiting up to `timeout_ms` for it; an fd that is none counts as signalled */
++auto signalled(int fence, int timeout_ms) -> bool
++{
++    if (fence < 0)
++        return true;
++    pollfd waited{fence, POLLIN, 0};
++    int ready;
++    do
++    {
++        ready = poll(&waited, 1, timeout_ms);
++    }
++    while (ready < 0 && errno == EINTR);
++    return ready != 0;
++}
++}
++
+ class mga::DisplaySink::PassthroughAllocator : public graphics::ClientBufferPassthroughSink
+ {
+ public:
+@@ -546,18 +651,37 @@ public:
      {
      }
  
@@ -454,7 +602,7 @@ Last-Update: 2026-12-02
      auto const passthrough = element.buffer
          ? dynamic_cast<ClientBufferPassthrough*>(element.buffer->native_buffer_base())
          : nullptr;
-@@ -568,12 +652,17 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -568,73 +692,145 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
      if (!source || source->planes.empty())
          return nullptr;
  
@@ -472,18 +620,29 @@ Last-Update: 2026-12-02
 +    PlaceAsked const asked{element.position, how.source, how.mirrored, how.rotation};
  
      std::shared_ptr<BufferBelow> shown;
++    std::shared_ptr<BufferBelow> late;
      std::shared_ptr<FBHandle const> test_fb;
-@@ -585,56 +674,120 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
-         tested = tested_below;
+-    bool tested;
+     {
+         std::lock_guard lock{passthrough_mutex};
+         shown = visible_below;
++        late = late_below;
+         test_fb = content_fb;
+-        tested = tested_below;
      }
      // The buffer that is on screen, where it is: nothing to make
 -    if (shown && shown->client_buffer == element.buffer && shown->position == element.position)
 +    if (shown && shown->client_buffer == element.buffer && shown->asked == asked)
          return shown;
-     // Tests need a frame of the content to commit with: from the second frame on
-     if (!test_fb)
-         return nullptr;
- 
+-    // Tests need a frame of the content to commit with: from the second frame on
+-    if (!test_fb)
++    /* The buffer that was passed for an earlier frame and did not go with it
++     * (not complete then, or its flip failed): the same one again, not
++     * another conversion of it.
++     */
++    if (late && late->client_buffer == element.buffer && late->asked == asked)
++        return late;
++
 +    geom::Size const source_size{static_cast<int>(source->width), static_cast<int>(source->height)};
 +    auto const placement = place_underlay(
 +        source_size,
@@ -493,8 +652,8 @@ Last-Update: 2026-12-02
 +        how.rotation,
 +        output->size());
 +    if (!placement)
-+        return nullptr;
-+
+         return nullptr;
+ 
 +    RefusedBelow const if_refused{source->format, source->modifier, source_size, *placement, skips_after_refusal};
 +    {
 +        std::lock_guard lock{passthrough_mutex};
@@ -607,16 +766,21 @@ Last-Update: 2026-12-02
      below->format = description->format;
      below->size = size;
  
-@@ -646,32 +799,22 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
-         tested && shown &&
-         shown->format == below->format &&
-         shown->size == below->size &&
+@@ -642,36 +838,42 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+      * scale, or not take the format on this plane after all): asked without
+      * showing anything, and once for buffers that differ only in content.
+      */
+-    auto const like_shown =
+-        tested && shown &&
+-        shown->format == below->format &&
+-        shown->size == below->size &&
 -        shown->position == below->position;
-+        same_place(shown->placement, below->placement);
-     if (!like_shown && !output->test_underlay(*test_fb, below->placement))
-     {
+-    if (!like_shown && !output->test_underlay(*test_fb, below->placement))
+-    {
 -        if (!logged_below_failure)
--        {
++    auto const like =
++        [&](std::shared_ptr<BufferBelow> const& other)
+         {
 -            logged_below_failure = true;
 -            mir::log_warning(
 -                "The display does not take a client buffer (%s %ux%u at %dx%d+%d+%d) on the plane below; "
@@ -628,10 +792,29 @@ Last-Update: 2026-12-02
 -                element.position.size.height.as_int(),
 -                element.position.top_left.x.as_int(),
 -                element.position.top_left.y.as_int());
--        }
++            return other && other->tested &&
++                other->format == below->format &&
++                other->size == below->size &&
++                same_place(other->placement, below->placement);
++        };
++    if (like(shown) || like(late))
++    {
++        below->tested = true;
++    }
++    else if (test_fb)
++    {
++        if (!output->test_underlay(*test_fb, below->placement))
++        {
++            return refuse("the kernel does not take it on the planes (test commit)");
+         }
 -        return nullptr;
-+        return refuse("the kernel does not take it on the planes (test commit)");
++        below->tested = true;
      }
++    /* else: a test needs a frame of the content to commit with, and this sink
++     * has shown none yet (it is new: the output was just configured, or
++     * switched on again). The flip itself is the test then, and one that
++     * fails refuses the buffer.
++     */
      return below;
  }
  
@@ -648,31 +831,253 @@ Last-Update: 2026-12-02
      auto const shows_them_all = elements.empty() || below;
  
      std::lock_guard lock{passthrough_mutex};
-@@ -699,8 +842,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
+@@ -681,52 +883,240 @@ auto mga::DisplaySink::pass_below(std::vector<ClientBufferPassthroughSink::Eleme
+ 
+ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
+ {
+-    std::shared_ptr<BufferBelow> below;
++    using namespace std::chrono_literals;
++
++    /* Flips of one buffer that may fail (the kernel busy with something else
++     * for a moment) before buffers like it are refused for a while
++     */
++    static constexpr int failed_flips_before_refusal{3};
++    /* Frames in a row that may go without a new buffer though one was passed,
++     * before buffers like it are refused for a while: a blitter that has
++     * stopped finishing, not one that is late
++     */
++    static constexpr int frames_without_new_before_refusal{60};
++    /* A buffer that is not complete this long after it was made no longer
++     * keeps newer ones waiting behind it
++     */
++    static constexpr auto patience_with_an_incomplete_buffer = 100ms;
++
++    std::shared_ptr<BufferBelow> passed;
++    std::shared_ptr<BufferBelow> late;
++    std::shared_ptr<BufferBelow> shown;
+     {
+         std::lock_guard lock{passthrough_mutex};
+-        below = std::move(next_below);
++        passed = std::move(next_below);
+         next_below = nullptr;
++        late = std::move(late_below);
++        late_below = nullptr;
++        shown = visible_below;
+     }
+-    if (!below)
++    if (!passed)
++    {
++        // Nothing for the plane below with this frame; what was still waiting for one goes
++        frames_without_new_below = 0;
+         return nullptr;
++    }
++    if (late == passed)
++        late = nullptr;
++
++    auto const refuse =
++        [this](BufferBelow const& buffer)
++        {
++            std::lock_guard lock{passthrough_mutex};
++            refused_below = std::make_shared<RefusedBelow>(buffer.if_refused);
++        };
+ 
+-    if (!needs_set_crtc && output->page_flip_with_underlay(*scheduled_fb, below->placement))
++    /*
++     * Which buffer goes on the plane with this frame.
++     *
++     * The one passed for it, if its content is complete (the converter's
++     * fence). The kernel would wait for a plane's IN_FENCE_FD for as long as
++     * it takes, the whole screen with it; so the wait is here, and short (a
++     * part of a frame): a conversion takes a few milliseconds and was started
++     * a few milliseconds ago.
++     *
++     * If it is not complete by then, it is late, not refused: it is kept and
++     * goes up with a later frame, and this frame shows what a hardware
++     * composer shows in its place, the picture before it. That is the buffer
++     * passed for the frame before, if that one was late too and is complete
++     * by now (a blitter that always takes longer than a frame shows every
++     * buffer, one frame later), else the buffer that is on screen, again.
++     */
++    auto const complete =
++        [&](std::shared_ptr<BufferBelow> const& buffer)
++        {
++            return buffer == shown || signalled(buffer->fence, 0);
++        };
++    if (!complete(passed) && !(late && complete(late)))
+     {
+-        // Waited for by now; the buffer may be shown again as it is
+-        below->fence = mir::Fd{};
+-        below->placement.in_fence_fd = -1;
+-        return below;
++        auto const refresh_rate = std::max(1u, output->max_refresh_rate());
++        auto const a_part_of_a_frame = static_cast<int>(std::clamp(250u / refresh_rate, 2u, 4u));
++        pollfd fences[2];
++        nfds_t count{0};
++        fences[count++] = pollfd{static_cast<int>(passed->fence), POLLIN, 0};
++        if (late)
++            fences[count++] = pollfd{static_cast<int>(late->fence), POLLIN, 0};
++        int ready;
++        do
++        {
++            ready = poll(fences, count, a_part_of_a_frame);
++        }
++        while (ready < 0 && errno == EINTR);
      }
  
-     /* The frame goes alone, then, its hole empty (black). The client still
+-    /* The frame goes alone, then, its hole empty (black). The client still
 -     * has to hear that its frame was dealt with.
-+     * has to hear that its frame was dealt with. A buffer that was not on
-+     * screen before is not tried again at once (see RefusedBelow).
-      */
-+    if (!needs_set_crtc)
++    std::shared_ptr<BufferBelow> chosen;
++    std::shared_ptr<BufferBelow> kept;
++    if (complete(passed))
 +    {
-+        std::lock_guard lock{passthrough_mutex};
-+        if (below != visible_below)
++        chosen = passed;
++    }
++    else if (late && complete(late))
++    {
++        chosen = late;
++        kept = passed;
++    }
++    else
++    {
++        chosen = shown;
++        /* One buffer waits. The older one, so that a blitter slower than the
++         * frames finishes something; but not one that has been incomplete
++         * for so long that it may never be.
++         */
++        auto const now = std::chrono::steady_clock::now();
++        kept = (late && now - late->prepared < patience_with_an_incomplete_buffer) ? late : passed;
++    }
++
++    std::shared_ptr<BufferBelow> on_plane;
++    if (needs_set_crtc)
++    {
++        /* This frame goes with a modeset, alone. That says nothing about the
++         * buffer: it goes up with the next frame.
++         */
++        if (!kept && chosen != shown)
++            kept = chosen;
++    }
++    else if (chosen)
++    {
++        if (output->page_flip_with_underlay(*scheduled_fb, chosen->placement))
 +        {
-+            refused_below = std::make_shared<RefusedBelow>(below->if_refused);
++            // Waited for by now; the buffer may be shown again as it is
++            chosen->fence = mir::Fd{};
++            chosen->placement.in_fence_fd = -1;
++            chosen->tested = true;
++            chosen->failed_flips = 0;
++            on_plane = chosen;
++        }
++        else if (chosen != shown)
++        {
++            /* Nothing changed on screen. One failed commit is not a reason
++             * to leave a video black for a second: the buffer is tried again
++             * with the next frame, unless that has happened a few times
++             * already, or the kernel never took one like it (then the flip
++             * was the test). Until then the picture before it stays, if the
++             * kernel takes that.
++             */
++            ++chosen->failed_flips;
++            if (!chosen->tested || chosen->failed_flips >= failed_flips_before_refusal)
++            {
++                refuse(*chosen);
++                if (kept == chosen)
++                    kept = nullptr;
++            }
++            else
++            {
++                kept = chosen;
++            }
++            if (shown && output->page_flip_with_underlay(*scheduled_fb, shown->placement))
++            {
++                on_plane = shown;
++            }
++        }
++        /* else: the buffer on screen cannot be flipped again. The frame goes
++         * alone, its hole empty (black); the buffer is passed again with the
++         * next frame and made anew.
++         */
++    }
++
++    if (passed == shown || (on_plane && on_plane != shown))
++    {
++        frames_without_new_below = 0;
++    }
++    else if (!needs_set_crtc)
++    {
++        /* For whoever reads the log: how often it happens, not every time */
++        ++late_frames;
++        if (late_frames == 1 || late_frames == 10 || late_frames == 100 || late_frames % 1000 == 0)
++        {
++            mir::log_info(
++                "A frame went without the client buffer passed for the plane below (not complete yet, or its "
++                "flip failed); %u so far. %s",
++                late_frames,
++                on_plane ? "The buffer before it stays on screen" : "There was none before it: a black area");
++        }
++        if (++frames_without_new_below >= frames_without_new_before_refusal)
++        {
++            mir::log_warning(
++                "No client buffer passed for the plane below was complete and flipped in %d frames; "
++                "not waited for any longer, and buffers like them are left alone for a while",
++                frames_without_new_below);
++            refuse(kept ? *kept : *passed);
++            kept = nullptr;
++            frames_without_new_below = 0;
 +        }
 +    }
-     if (!below->consumed)
++
++    {
++        std::lock_guard lock{passthrough_mutex};
++        late_below = kept;
++    }
++
++    /* The client hears that its frame was dealt with, as when GL composition
++     * samples a buffer, whether the buffer is on screen now, waits for a
++     * later frame or was left out: it may draw on.
+      */
+-    if (!below->consumed)
++    if (!passed->consumed)
      {
-         below->consumed = true;
-@@ -721,6 +873,23 @@ void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& be
-         tested_below = below != nullptr;
+-        below->consumed = true;
+-        if (auto const passthrough = dynamic_cast<ClientBufferPassthrough*>(below->client_buffer->native_buffer_base()))
++        passed->consumed = true;
++        if (auto const passthrough = dynamic_cast<ClientBufferPassthrough*>(passed->client_buffer->native_buffer_base()))
+             passthrough->consumed();
+     }
+-    return nullptr;
++    return on_plane;
+ }
+ 
+-void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& below)
++void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& below, bool committed)
+ {
+     std::shared_ptr<BufferBelow> previous;
+     {
+         std::lock_guard lock{passthrough_mutex};
++        content_fb = visible_fb;
++        if (!below && !committed)
++        {
++            /* No commit took the buffer off the plane (the flip and the
++             * modeset both failed): it is still what the plane shows, and its
++             * framebuffer must not go. Removing a framebuffer that is in use
++             * makes the kernel switch its plane off, or the whole CRTC.
++             */
++            return;
++        }
+         previous = std::move(visible_below);
+         visible_below = below;
+-        content_fb = visible_fb;
+-        tested_below = below != nullptr;
      }
  
+-    // As GL composition does when it samples a buffer: the client may draw on
+-    if (below && !below->consumed)
 +    if (below && !previous)
-+    {
+     {
+-        below->consumed = true;
+-        if (auto const passthrough = dynamic_cast<ClientBufferPassthrough*>(below->client_buffer->native_buffer_base()))
+-            passthrough->consumed();
 +        mir::log_info(
 +            "A client buffer (%s %dx%d) is on the plane below, at %ux%u+%d+%d",
 +            mg::DRMFormat{below->format}.name(),
@@ -686,14 +1091,12 @@ Last-Update: 2026-12-02
 +    else if (previous && !below)
 +    {
 +        mir::log_info("No client buffer on the plane below any more");
-+    }
-+
-     // As GL composition does when it samples a buffer: the client may draw on
-     if (below && !below->consumed)
-     {
+     }
+     /* `previous` goes here, if this was the last use of it: its framebuffer is
+      * off the plane, and the client's buffer (or the converter's) is free.
 --- a/src/platforms/atomic-kms/server/kms/display_sink.h
 +++ b/src/platforms/atomic-kms/server/kms/display_sink.h
-@@ -112,11 +112,14 @@ public:
+@@ -112,25 +112,39 @@ public:
      auto gbm_device() const -> std::shared_ptr<struct gbm_device>;
  
      /**
@@ -711,24 +1114,47 @@ Last-Update: 2026-12-02
  
  protected:
      auto maybe_create_allocator(DisplayAllocator::Tag const& type_tag) -> DisplayAllocator* override;
-@@ -127,7 +130,10 @@ private:
+ 
+ private:
+-    void set_crtc(FBHandle const&);
++    bool set_crtc(FBHandle const&);
+ 
      class PassthroughAllocator;
      /* A client buffer as a framebuffer for the plane below */
      struct BufferBelow;
 -    auto prepare_below(ClientBufferPassthroughSink::Element const& element) -> std::shared_ptr<BufferBelow>;
+-    /* In post(): the flip of scheduled_fb with the buffer passed for it, if there is one and it works */
 +    struct RefusedBelow;
 +    auto prepare_below(
 +        ClientBufferPassthroughSink::Element const& element,
 +        ClientBufferPassthroughSink::Placement const& how) -> std::shared_ptr<BufferBelow>;
-     /* In post(): the flip of scheduled_fb with the buffer passed for it, if there is one and it works */
++    /*
++     * In post(): the flip of scheduled_fb with a buffer on the plane below, if
++     * there is one for it: the buffer passed for this frame, or, while that
++     * is not complete yet, the one passed before it or the one on screen.
++     *
++     * \return what is on the plane below after it; nullptr when scheduled_fb
++     *         is still to be flipped, alone
++     */
      auto flip_with_buffer_below() -> std::shared_ptr<BufferBelow>;
-     void buffer_below_shown(std::shared_ptr<BufferBelow> const& below);
-@@ -165,7 +171,8 @@ private:
+-    void buffer_below_shown(std::shared_ptr<BufferBelow> const& below);
++    /* After post()'s commits: `below` is on the plane below; `committed`: scheduled_fb reached the screen */
++    void buffer_below_shown(std::shared_ptr<BufferBelow> const& below, bool committed);
+ 
+     std::shared_ptr<struct gbm_device> const gbm;
+     std::shared_ptr<DisplayReport> const listener;
+@@ -162,10 +176,13 @@ private:
+     std::mutex passthrough_mutex;
+     std::shared_ptr<PassthroughAllocator> passthrough_allocator;
+     std::shared_ptr<BufferBelow> next_below;      //< For the next post()
++    std::shared_ptr<BufferBelow> late_below;      //< Passed for a frame that went without it: for a later post()
      std::shared_ptr<BufferBelow> visible_below;   //< On the plane below now
      std::shared_ptr<FBHandle const> content_fb;   //< A copy of visible_fb, to test commits with
-     bool tested_below{false};                     //< The buffer on screen passed a test: the like need none
+-    bool tested_below{false};                     //< The buffer on screen passed a test: the like need none
 -    bool logged_below_failure{false};
 +    int refusals_logged{0};                       //< Only the thread that calls place_below() uses it
++    int frames_without_new_below{0};              //< Frames in a row that showed no new buffer though one was passed; post() only
++    unsigned late_frames{0};                      //< How often a frame went without the buffer passed for it; post() only
 +    std::shared_ptr<RefusedBelow> refused_below;  //< What did not work last; guarded by passthrough_mutex
  };
  
@@ -1426,7 +1852,19 @@ Last-Update: 2026-12-02
  #include <mir/graphics/drm_formats.h>
  #include <mir/graphics/kms_framebuffer.h>
  #include <mir/graphics/platform.h>
-@@ -140,6 +142,59 @@ public:
+@@ -28,7 +30,11 @@
+ #include "mock_kms_output.h"
+ 
+ #include <drm_fourcc.h>
++#include <chrono>
+ #include <fcntl.h>
++#include <functional>
++#include <thread>
++#include <unistd.h>
+ #include <xf86drm.h>
+ 
+ #include <gtest/gtest.h>
+@@ -140,11 +146,109 @@ public:
      int times_consumed{0};
  };
  
@@ -1440,6 +1878,10 @@ Last-Update: 2026-12-02
 +    std::vector<uint64_t> released;
 +    /* What the memory behind the result's fds is (they are numbers here, not files) */
 +    mg::DmabufProtection result_protection{mg::DmabufProtection::protected_memory};
++    /* Each result gets the next cookie when set */
++    bool count_cookies{false};
++    /* Each result gets a fence of its own from this when set */
++    std::function<int()> make_fence;
 +
 +    FakeConverterModule()
 +    {
@@ -1468,6 +1910,10 @@ Last-Update: 2026-12-02
 +            result->buffer.width = request->width;
 +            result->buffer.height = request->height;
 +            result->buffer.strides[0] = request->width * 2;
++            if (me->count_cookies)
++                result->cookie = static_cast<uint64_t>(me->converts);
++            if (me->make_fence)
++                result->fence_fd = me->make_fence();
 +        }
 +        return me->outcome;
 +    }
@@ -1483,10 +1929,52 @@ Last-Update: 2026-12-02
 +    }
 +};
 +
++/* A sync file for a converter's result, as far as poll() can tell: it signals when the test says so */
++class TestFence
++{
++public:
++    TestFence()
++    {
++        int fds[2];
++        if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0)
++            abort();
++        fence = fds[0];
++        signaller = mir::Fd{fds[1]};
++    }
++
++    void signal()
++    {
++        if (write(signaller, "", 1) != 1)
++            abort();
++    }
++
++    /* Whether whoever took the fence over has closed it */
++    auto closed() const -> bool
++    {
++        return fcntl(fence, F_GETFD) == -1;
++    }
++
++    /* Given to the converter's result: Mir's to close from then on */
++    int fence;
++
++private:
++    mir::Fd signaller;
++};
++
  MATCHER_P(IsFramebuffer, fb_id, "")
  {
      return static_cast<uint32_t>(arg) == static_cast<uint32_t>(fb_id);
-@@ -220,6 +275,20 @@ struct AtomicDisplaySinkPassthrough : Test
+ }
+ 
++MATCHER_P(IsUnderlayOf, fb_id, "")
++{
++    return arg.fb_id == static_cast<uint32_t>(fb_id);
++}
++
+ MATCHER_P5(IsUnderlay, fb_id, x, y, w, h, "")
+ {
+     return arg.fb_id == static_cast<uint32_t>(fb_id) &&
+@@ -220,6 +324,20 @@ struct AtomicDisplaySinkPassthrough : Test
          return {std::move(sink), passthrough};
      }
  
@@ -1507,7 +1995,7 @@ Last-Update: 2026-12-02
      NiceMock<mtd::MockDRM> mock_drm;
      NiceMock<mtd::MockGBM> mock_gbm;
      int const drm_fd{open("/dev/dri/card0", 0, 0)};
-@@ -232,6 +301,33 @@ struct AtomicDisplaySinkPassthrough : Test
+@@ -232,6 +350,33 @@ struct AtomicDisplaySinkPassthrough : Test
      std::shared_ptr<StubProtectedBuffer> const video{
          std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 23)};
      geom::Rectangle const place{{100, 200}, {1280, 720}};
@@ -1541,7 +2029,96 @@ Last-Update: 2026-12-02
  };
  }
  
-@@ -612,3 +708,383 @@ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
+@@ -358,8 +503,8 @@ TEST_F(AtomicDisplaySinkPassthrough, falls_back_to_the_frame_alone_when_the_comm
+         EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(2), _)).WillOnce(Return(false));
+         EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
+     }
+-    // It was never on a plane
+-    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    // One failed flip is not the end of the buffer: it is kept for the next frame
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
+ 
+     post_frame(*sink, 2);
+ 
+@@ -367,6 +512,18 @@ TEST_F(AtomicDisplaySinkPassthrough, falls_back_to_the_frame_alone_when_the_comm
+     EXPECT_THAT(video->times_consumed, Eq(1));
+     Mock::VerifyAndClearExpectations(output.get());
+     Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // The same buffer with the next frame: as it was made, and this time the kernel takes it
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlay(55, 100, 200, 1280, 720)))
++        .WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip(_)).Times(0);
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 3);
++    EXPECT_THAT(video->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
+ }
+ 
+ TEST_F(AtomicDisplaySinkPassthrough, the_buffer_on_screen_keeps_its_framebuffer_until_the_plain_flip_when_its_next_flip_fails)
+@@ -585,21 +742,54 @@ TEST_F(AtomicDisplaySinkPassthrough, needs_an_upright_output)
+     EXPECT_FALSE(passthrough->pass_below({{video, place}}));
+ }
+ 
+-TEST_F(AtomicDisplaySinkPassthrough, needs_a_frame_on_screen_to_test_with)
++TEST_F(AtomicDisplaySinkPassthrough, the_first_frame_of_a_sink_takes_a_buffer_without_a_test)
+ {
++    // As after every reconfiguration (the screen switched on again): no frame of this sink is on screen yet
+     auto const sink = make_sink();
+     make_content_surface(*sink, DRM_FORMAT_ARGB8888);
+     auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
+     ASSERT_THAT(passthrough, NotNull());
+ 
++    // There is no frame to ask the kernel with: the flip is the test
+     EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
+-    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
+ 
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(1), IsUnderlay(55, 100, 200, 1280, 720)))
++        .WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip(_)).Times(0);
+     post_frame(*sink, 1);
+     Mock::VerifyAndClearExpectations(output.get());
+ 
+-    EXPECT_CALL(*output, test_underlay(IsFramebuffer(1), _)).WillOnce(Return(true));
+-    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++    // And the buffers like it that follow need none either
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
++    EXPECT_TRUE(passthrough->pass_below({{next, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, an_untested_buffer_whose_flip_fails_is_refused_as_by_a_test)
++{
++    auto const sink = make_sink();
++    make_content_surface(*sink, DRM_FORMAT_ARGB8888);
++    auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++    ASSERT_THAT(passthrough, NotNull());
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(1), _)).WillOnce(Return(false));
++        EXPECT_CALL(*output, page_flip(IsFramebuffer(1))).WillOnce(Return(true));
++    }
++    // It was never on a plane, and is not kept for another try
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    post_frame(*sink, 1);
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // The kernel does not take the like: not made again for a while
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
++    EXPECT_FALSE(passthrough->pass_below({{next, place}}));
+ }
+ 
+ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
+@@ -612,3 +802,676 @@ TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
      sink.reset();
      Mock::VerifyAndClearExpectations(&mock_drm);
  }
@@ -1749,10 +2326,8 @@ Last-Update: 2026-12-02
 +TEST_F(AtomicDisplaySinkPassthrough, the_converters_fence_goes_with_the_flip)
 +{
 +    FakeConverterModule module;
-+    int fds[2];
-+    ASSERT_THAT(pipe(fds), Eq(0));
-+    mir::Fd const other_end{fds[0]};
-+    module.result.fence_fd = fds[1];
++    TestFence fence;
++    module.result.fence_fd = fence.fence;
 +    use_converter(module);
 +    auto const [sink, passthrough] = make_passthrough_sink();
 +
@@ -1762,12 +2337,14 @@ Last-Update: 2026-12-02
 +    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).WillOnce(DoAll(SaveArg<1>(&flipped), Return(true)));
 +
 +    ASSERT_TRUE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
++    // The blitter is done before the frame goes out
++    fence.signal();
 +    post_frame(*sink, 2);
 +
-+    EXPECT_THAT(tested.in_fence_fd, Eq(fds[1]));
-+    EXPECT_THAT(flipped.in_fence_fd, Eq(fds[1]));
++    EXPECT_THAT(tested.in_fence_fd, Eq(fence.fence));
++    EXPECT_THAT(flipped.in_fence_fd, Eq(fence.fence));
 +    // Waited for with that flip: closed, and not given again with the next
-+    EXPECT_THAT(fcntl(fds[1], F_GETFD), Eq(-1));
++    EXPECT_TRUE(fence.closed());
 +}
 +
 +TEST_F(AtomicDisplaySinkPassthrough, a_buffer_the_converter_leaves_as_it_is_goes_on_the_plane_itself)
@@ -1825,40 +2402,25 @@ Last-Update: 2026-12-02
 +    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
 +}
 +
-+TEST_F(AtomicDisplaySinkPassthrough, a_new_buffer_whose_flip_failed_is_not_tried_with_the_next_frames)
-+{
-+    auto const [sink, passthrough] = make_passthrough_sink();
-+    ASSERT_TRUE(passthrough->place_below(element(video, place), placed()));
-+
-+    // As when the buffer's fence did not signal in time
-+    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(2), _)).WillOnce(Return(false));
-+    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
-+    post_frame(*sink, 2);
-+    Mock::VerifyAndClearExpectations(output.get());
-+
-+    // The video's next frame: not made, not waited for
-+    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
-+    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
-+    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
-+    EXPECT_CALL(*output, page_flip(IsFramebuffer(3))).WillOnce(Return(true));
-+    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
-+    EXPECT_FALSE(passthrough->place_below(element(next, place), placed()));
-+    post_frame(*sink, 3);
-+    Mock::VerifyAndClearExpectations(output.get());
-+    Mock::VerifyAndClearExpectations(&mock_drm);
-+}
-+
 +TEST_F(AtomicDisplaySinkPassthrough, a_frame_that_needed_a_modeset_does_not_count_against_the_buffer)
 +{
 +    auto const [sink, passthrough] = make_passthrough_sink();
 +    ASSERT_TRUE(passthrough->place_below(element(video, place), placed()));
 +    sink->schedule_set_crtc();
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
 +    post_frame(*sink, 2);
 +    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
 +
-+    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(true));
-+    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
-+    EXPECT_TRUE(passthrough->place_below(element(next, place), placed()));
++    // The buffer goes up with the frame after the modeset, as it was made
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlay(55, 100, 200, 1280, 720)))
++        .WillOnce(Return(true));
++    EXPECT_TRUE(passthrough->place_below(element(video, place), placed()));
++    post_frame(*sink, 3);
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
 +}
 +
 +TEST_F(AtomicDisplaySinkPassthrough, a_placement_is_needed_for_each_element)
@@ -1876,547 +2438,67 @@ Last-Update: 2026-12-02
 +    EXPECT_TRUE(passthrough->place_below({}, {}));
 +}
 +
-+/* Protected content stays in protected memory */
-+TEST_F(AtomicDisplaySinkPassthrough, a_protected_buffer_converted_into_ordinary_memory_goes_on_no_plane)
++/*
++ * Buffers that are late, and flips that fail once: neither is a reason to
++ * show a video black (let alone for a second).
++ */
++TEST_F(AtomicDisplaySinkPassthrough, a_buffer_that_is_not_complete_leaves_the_one_before_it_on_screen_and_goes_up_when_it_is)
 +{
 +    FakeConverterModule module;
-+    // A module that blits a secure decoder's output into the ordinary heap
-+    module.result_protection = mg::DmabufProtection::not_protected;
++    module.count_cookies = true;
 +    use_converter(module);
 +    auto const [sink, passthrough] = make_passthrough_sink();
-+    auto const decoded = make_decoder_buffer();
-+    ASSERT_TRUE(decoded->is_protected());
-+
-+    // Its result is not imported, made a framebuffer of, or asked about
-+    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
-+    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
-+    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
-+    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
-+
-+    EXPECT_FALSE(passthrough->place_below(element(decoded, place), placed()));
-+    EXPECT_THAT(module.converts, Eq(1));
-+    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-+
-+    // The frame goes alone: a black area
-+    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    auto const first = make_decoder_buffer(29);
++    ASSERT_TRUE(passthrough->place_below(element(first, place), placed()));
 +    post_frame(*sink, 2);
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
 +
-+    // And such a module is not asked frame after frame
-+    for (auto i = 0; i != 60; ++i)
++    // The video's next buffer: the blitter is not done with it when the frame goes out
++    TestFence fence;
++    module.result.fence_fd = fence.fence;
++    auto const second = make_decoder_buffer(30);
++    EXPECT_TRUE(passthrough->place_below(element(second, place), placed()));
++    module.result.fence_fd = -1;
++
++    // The frame goes with the picture before it, not with a hole
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlayOf(55))).WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip(_)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++    post_frame(*sink, 3);
++    // The client may draw on; nothing went back to the converter
++    EXPECT_THAT(second->times_consumed, Eq(1));
++    EXPECT_THAT(module.released, IsEmpty());
++    EXPECT_FALSE(fence.closed());
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // Passed again with the next frame, it is the buffer that was made: no second conversion, no test
++    fence.signal();
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_TRUE(passthrough->place_below(element(second, place), placed()));
++    EXPECT_THAT(module.converts, Eq(2));
 +    {
-+        EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(4), IsUnderlayOf(56))).WillOnce(Return(true));
++        EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
 +    }
-+    EXPECT_THAT(module.converts, Eq(1));
++    post_frame(*sink, 4);
++    EXPECT_THAT(module.released, ElementsAre(1u));
++    EXPECT_THAT(second->times_consumed, Eq(1));
++    EXPECT_TRUE(fence.closed());
 +    Mock::VerifyAndClearExpectations(output.get());
 +    Mock::VerifyAndClearExpectations(&mock_drm);
 +}
 +
-+TEST_F(AtomicDisplaySinkPassthrough, a_result_that_cannot_be_told_to_be_protected_goes_on_no_plane_either)
++TEST_F(AtomicDisplaySinkPassthrough, while_every_buffer_is_a_frame_late_every_buffer_is_shown_a_frame_later)
 +{
 +    FakeConverterModule module;
-+    module.result_protection = mg::DmabufProtection::unknown;
++    module.count_cookies = true;
 +    use_converter(module);
 +    auto const [sink, passthrough] = make_passthrough_sink();
 +
-+    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
-+    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
-+    EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
-+    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-+    Mock::VerifyAndClearExpectations(output.get());
-+    Mock::VerifyAndClearExpectations(&mock_drm);
-+}
---- a/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
-+++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
-@@ -18,6 +18,7 @@
- 
- #include <drm_fourcc.h>
- #include <fcntl.h>
-+#include <map>
- #include <unistd.h>
- 
- #include <gtest/gtest.h>
-@@ -90,19 +91,38 @@ struct ProtectedBufferConverter : Test
-         module.result.cookie = 0xc00c1e;
-     }
- 
-+    /* A converter of the module, told by the test what the memory behind the result's fds is
-+     * (they are numbers here, not files the kernel could be asked about)
-+     */
-+    auto make_converter() -> std::shared_ptr<mga::ProtectedBufferConverter>
-+    {
-+        return std::make_shared<mga::ProtectedBufferConverter>(
-+            module.functions(),
-+            [this](int fd)
-+            {
-+                asked_about.push_back(fd);
-+                auto const found = protection.find(fd);
-+                return found != protection.end() ? found->second : mg::DmabufProtection::protected_memory;
-+            });
-+    }
-+
-     FakeModule module;
-+    std::map<int, mg::DmabufProtection> protection;
-+    std::vector<int> asked_about;
-     mg::ClientBufferPassthrough::DmabufDescription source;
-     std::vector<uint32_t> const formats{DRM_FORMAT_XRGB8888, DRM_FORMAT_YUYV};
-+    /* The whole buffer, upright, 1280x720 on screen */
-+    mga::UnderlayPlacement const whole{{{0, 0}, {1920, 1088}}, {{100, 200}, {1280, 720}}, false, 0};
- };
- }
- 
- TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
- {
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     mga::ProtectedBufferConverter::Converted converted;
- 
-     ASSERT_THAT(
--        converter->convert(source, {1280, 720}, formats, converted),
-+        converter->convert(source, true, whole, formats, converted),
-         Eq(mga::ProtectedBufferConverter::Outcome::converted));
- 
-     EXPECT_THAT(module.request.source.width, Eq(1920u));
-@@ -115,19 +135,65 @@ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
-     EXPECT_THAT(module.request.source.fds[2], Eq(-1));
-     EXPECT_THAT(module.request.source.offsets[1], Eq(1920u * 1088u));
-     EXPECT_THAT(module.request.source.strides[1], Eq(1920u));
-+    EXPECT_THAT(module.request.is_protected, Eq(1u));
-+    EXPECT_THAT(module.request.crop_x, Eq(0u));
-+    EXPECT_THAT(module.request.crop_y, Eq(0u));
-+    EXPECT_THAT(module.request.crop_w, Eq(1920u << 16));
-+    EXPECT_THAT(module.request.crop_h, Eq(1088u << 16));
-+    EXPECT_THAT(module.request.mirrored, Eq(0u));
-+    EXPECT_THAT(module.request.rotation, Eq(0u));
-     EXPECT_THAT(module.request.width, Eq(1280u));
-     EXPECT_THAT(module.request.height, Eq(720u));
--    EXPECT_THAT(module.request.rotation, Eq(0u));
-     EXPECT_THAT(module.request_formats, ElementsAreArray(formats));
- }
- 
-+TEST_F(ProtectedBufferConverter, asks_the_module_for_the_part_of_the_buffer_turned_as_placed)
-+{
-+    auto const converter = make_converter();
-+    mga::ProtectedBufferConverter::Converted converted;
-+    // A decoder's 1920x1080 picture in its 1920x1088 buffer, less half a pixel at the left, on its side
-+    mga::UnderlayPlacement const turned{{{0.5, 0}, {1919.5, 1080}}, {{0, 0}, {720, 1280}}, true, 270};
-+
-+    ASSERT_THAT(
-+        converter->convert(source, false, turned, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::converted));
-+
-+    EXPECT_THAT(module.request.is_protected, Eq(0u));
-+    EXPECT_THAT(module.request.crop_x, Eq(0x8000u));
-+    EXPECT_THAT(module.request.crop_y, Eq(0u));
-+    EXPECT_THAT(module.request.crop_w, Eq((1919u << 16) + 0x8000u));
-+    EXPECT_THAT(module.request.crop_h, Eq(1080u << 16));
-+    EXPECT_THAT(module.request.mirrored, Eq(1u));
-+    EXPECT_THAT(module.request.rotation, Eq(270u));
-+    EXPECT_THAT(module.request.width, Eq(720u));
-+    EXPECT_THAT(module.request.height, Eq(1280u));
-+}
-+
-+TEST_F(ProtectedBufferConverter, gives_how_the_module_says_its_ycbcr_is_encoded)
-+{
-+    module.result.buffer.format = DRM_FORMAT_YUYV;
-+    module.result.buffer.strides[0] = 1280 * 2;
-+    module.result.color_encoding = MIR_PROTECTED_BUFFER_COLOR_ENCODING_BT709;
-+    module.result.color_range = MIR_PROTECTED_BUFFER_COLOR_RANGE_LIMITED;
-+    auto const converter = make_converter();
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    ASSERT_THAT(
-+        converter->convert(source, true, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::converted));
-+
-+    EXPECT_THAT(converted.description.format, Eq(uint32_t{DRM_FORMAT_YUYV}));
-+    EXPECT_THAT(converted.color_encoding, Eq(uint32_t{MIR_PROTECTED_BUFFER_COLOR_ENCODING_BT709}));
-+    EXPECT_THAT(converted.color_range, Eq(uint32_t{MIR_PROTECTED_BUFFER_COLOR_RANGE_LIMITED}));
-+}
-+
- TEST_F(ProtectedBufferConverter, gives_the_modules_buffer_and_returns_it_when_let_go)
- {
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     {
-         mga::ProtectedBufferConverter::Converted converted;
-         ASSERT_THAT(
--            converter->convert(source, {1280, 720}, formats, converted),
-+            converter->convert(source, true, whole, formats, converted),
-             Eq(mga::ProtectedBufferConverter::Outcome::converted));
- 
-         EXPECT_THAT(converted.description.width, Eq(1280u));
-@@ -154,11 +220,11 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
-     mir::Fd const other_end{fds[0]};
-     module.result.fence_fd = fds[1];
- 
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     {
-         mga::ProtectedBufferConverter::Converted converted;
-         ASSERT_THAT(
--            converter->convert(source, {1280, 720}, formats, converted),
-+            converter->convert(source, true, whole, formats, converted),
-             Eq(mga::ProtectedBufferConverter::Outcome::converted));
-         EXPECT_THAT(static_cast<int>(converted.fence), Eq(fds[1]));
-     }
-@@ -169,11 +235,11 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
- TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
- {
-     module.outcome = MIR_PROTECTED_BUFFER_AS_IT_IS;
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     mga::ProtectedBufferConverter::Converted converted;
- 
-     EXPECT_THAT(
--        converter->convert(source, {1280, 720}, formats, converted),
-+        converter->convert(source, true, whole, formats, converted),
-         Eq(mga::ProtectedBufferConverter::Outcome::as_it_is));
-     EXPECT_THAT(converted.hold, IsNull());
-     EXPECT_THAT(module.released, IsEmpty());
-@@ -182,11 +248,11 @@ TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
- TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
- {
-     module.outcome = -EIO;
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     mga::ProtectedBufferConverter::Converted converted;
- 
-     EXPECT_THAT(
--        converter->convert(source, {1280, 720}, formats, converted),
-+        converter->convert(source, true, whole, formats, converted),
-         Eq(mga::ProtectedBufferConverter::Outcome::failed));
-     EXPECT_THAT(converted.hold, IsNull());
-     EXPECT_THAT(module.released, IsEmpty());
-@@ -195,11 +261,11 @@ TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
- TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
- {
-     module.result.buffer.num_planes = 0;
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     mga::ProtectedBufferConverter::Converted converted;
- 
-     EXPECT_THAT(
--        converter->convert(source, {1280, 720}, formats, converted),
-+        converter->convert(source, true, whole, formats, converted),
-         Eq(mga::ProtectedBufferConverter::Outcome::failed));
-     EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
- }
-@@ -207,11 +273,11 @@ TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
- TEST_F(ProtectedBufferConverter, the_module_is_not_asked_about_buffers_without_planes)
- {
-     source.planes.clear();
--    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    auto const converter = make_converter();
-     mga::ProtectedBufferConverter::Converted converted;
- 
-     EXPECT_THAT(
--        converter->convert(source, {1280, 720}, formats, converted),
-+        converter->convert(source, true, whole, formats, converted),
-         Eq(mga::ProtectedBufferConverter::Outcome::failed));
-     EXPECT_THAT(module.converts, Eq(0));
- }
-@@ -220,10 +286,10 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
- {
-     std::shared_ptr<void> hold;
-     {
--        auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+        auto const converter = make_converter();
-         mga::ProtectedBufferConverter::Converted converted;
-         ASSERT_THAT(
--            converter->convert(source, {1280, 720}, formats, converted),
-+            converter->convert(source, true, whole, formats, converted),
-             Eq(mga::ProtectedBufferConverter::Outcome::converted));
-         hold = converted.hold;
-     }
-@@ -234,3 +300,116 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
-     EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-     EXPECT_TRUE(module.destroyed);
- }
-+
-+TEST_F(ProtectedBufferConverter, the_part_asked_for_never_ends_past_the_buffers_edge)
-+{
-+    auto const converter = make_converter();
-+    mga::ProtectedBufferConverter::Converted converted;
-+    // Two thirds of the buffer, from a third in: neither edge nor size is a whole number of 65536ths
-+    auto const placement =
-+        mga::place_underlay({1920, 1088}, {{-100, -100}, {300, 300}}, {}, false, 0, {2000, 1200});
-+    ASSERT_TRUE(placement.has_value());
-+
-+    ASSERT_THAT(
-+        converter->convert(source, true, *placement, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::converted));
-+
-+    EXPECT_THAT(uint64_t{module.request.crop_x} + module.request.crop_w, Eq(uint64_t{1920} << 16));
-+    EXPECT_THAT(uint64_t{module.request.crop_y} + module.request.crop_h, Eq(uint64_t{1088} << 16));
-+}
-+
-+TEST_F(ProtectedBufferConverter, the_result_of_a_protected_buffer_must_be_protected_memory)
-+{
-+    auto const converter = make_converter();
-+    module.result.buffer.num_planes = 2;
-+    module.result.buffer.fds[1] = 24;
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    ASSERT_THAT(
-+        converter->convert(source, true, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::converted));
-+    // Every plane of the result was asked about, and nothing of the source (it is what it is)
-+    EXPECT_THAT(asked_about, ElementsAre(23, 24));
-+    EXPECT_THAT(module.released, IsEmpty());
-+}
-+
-+TEST_F(ProtectedBufferConverter, a_result_of_ordinary_memory_for_a_protected_buffer_is_given_back_unshown)
-+{
-+    auto const converter = make_converter();
-+    int fds[2];
-+    ASSERT_THAT(pipe(fds), Eq(0));
-+    mir::Fd const other_end{fds[0]};
-+    module.result.fence_fd = fds[1];
-+    // As a module that blits into the ordinary heap would give
-+    protection[23] = mg::DmabufProtection::not_protected;
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    EXPECT_THAT(
-+        converter->convert(source, true, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
-+
-+    // Nothing of it is left for a plane, and the module has it back, fence and all
-+    EXPECT_THAT(converted.description.planes, IsEmpty());
-+    EXPECT_THAT(converted.hold, IsNull());
-+    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-+    EXPECT_THAT(fcntl(fds[1], F_GETFD), Eq(-1));
-+}
-+
-+TEST_F(ProtectedBufferConverter, one_plane_of_ordinary_memory_is_enough_to_refuse_the_result)
-+{
-+    auto const converter = make_converter();
-+    module.result.buffer.num_planes = 2;
-+    module.result.buffer.fds[1] = 24;
-+    protection[24] = mg::DmabufProtection::not_protected;
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    EXPECT_THAT(
-+        converter->convert(source, true, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
-+    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-+}
-+
-+TEST_F(ProtectedBufferConverter, a_result_that_cannot_be_told_to_be_protected_is_not_taken_for_protected)
-+{
-+    auto const converter = make_converter();
-+    // The kernel could not be asked (no file descriptor left, say)
-+    protection[23] = mg::DmabufProtection::unknown;
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    EXPECT_THAT(
-+        converter->convert(source, true, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
-+    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-+}
-+
-+TEST_F(ProtectedBufferConverter, the_result_of_an_ordinary_buffer_may_be_ordinary_memory)
-+{
-+    auto const converter = make_converter();
-+    protection[23] = mg::DmabufProtection::not_protected;
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    EXPECT_THAT(
-+        converter->convert(source, false, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::converted));
-+    EXPECT_THAT(asked_about, IsEmpty());
-+    EXPECT_THAT(module.released, IsEmpty());
-+}
-+
-+TEST_F(ProtectedBufferConverter, the_kernel_is_asked_about_a_result_when_nobody_else_is_named)
-+{
-+    /* The converter as the display makes it: the result's fd is whatever the
-+     * module says, and here it is a pipe, which is nobody's protected memory.
-+     */
-+    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
-+    int fds[2];
-+    ASSERT_THAT(pipe(fds), Eq(0));
-+    mir::Fd const read_end{fds[0]};
-+    mir::Fd const write_end{fds[1]};
-+    module.result.buffer.fds[0] = read_end;
-+    mga::ProtectedBufferConverter::Converted converted;
-+
-+    EXPECT_THAT(
-+        converter->convert(source, true, whole, formats, converted),
-+        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
-+    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
-+}
---- a/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
-+++ b/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
-@@ -202,3 +202,172 @@ TEST(UnderlayGeometry, nothing_for_an_empty_buffer_or_place)
-     EXPECT_FALSE(mga::underlay_geometry({0, 720}, {{0, 0}, {1280, 720}}, {2000, 1200}).has_value());
-     EXPECT_FALSE(mga::underlay_geometry({1280, 720}, {{0, 0}, {0, 720}}, {2000, 1200}).has_value());
- }
-+
-+namespace
-+{
-+MATCHER_P4(IsSource, x, y, w, h, "")
-+{
-+    auto const near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
-+    return near(arg.source.top_left.x.as_value(), x) && near(arg.source.top_left.y.as_value(), y) &&
-+        near(arg.source.size.width.as_value(), w) && near(arg.source.size.height.as_value(), h);
-+}
-+}
-+
-+TEST(UnderlayPlacement, a_whole_upright_buffer_fills_its_place)
-+{
-+    auto const placement = mga::place_underlay({1920, 1080}, {{100, 200}, {1280, 720}}, {}, false, 0, {2000, 1200});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 0, 1920, 1080));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{100, 200}, {1280, 720}}));
-+    EXPECT_FALSE(placement->mirrored);
-+    EXPECT_THAT(placement->rotation, Eq(0));
-+}
-+
-+TEST(UnderlayPlacement, only_the_source_rectangle_of_the_buffer_is_shown)
-+{
-+    // A decoder's 1920x1080 picture in its 1920x1088 buffer
-+    auto const placement =
-+        mga::place_underlay({1920, 1088}, {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1080}}, false, 0, {2000, 1200});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 0, 1920, 1080));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {1920, 1080}}));
-+}
-+
-+TEST(UnderlayPlacement, a_source_rectangle_is_cut_to_the_buffer)
-+{
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{0, 0}, {1280, 720}}, {{-10, 700}, {1300, 40}}, false, 0, {2000, 1200});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 700, 1280, 20));
-+
-+    EXPECT_FALSE(
-+        mga::place_underlay({1280, 720}, {{0, 0}, {1280, 720}}, {{1280, 0}, {10, 10}}, false, 0, {2000, 1200})
-+            .has_value());
-+}
-+
-+TEST(UnderlayPlacement, the_part_off_the_output_is_cut_from_the_source_in_proportion)
-+{
-+    // Half size, a quarter of it off the left edge, 40 rows off the bottom
-+    auto const placement =
-+        mga::place_underlay({1920, 1080}, {{-240, 700}, {960, 540}}, {}, false, 0, {2000, 1200});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(480, 0, 1440, 1000));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 700}, {720, 500}}));
-+}
-+
-+TEST(UnderlayPlacement, turned_a_quarter_clockwise_the_left_of_the_place_is_the_bottom_of_the_buffer)
-+{
-+    // 1280x720 on its side in a 720x1280 box, 100 columns off the left edge
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{-100, 0}, {720, 1280}}, {}, false, 90, {1200, 2000});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 0, 1280, 620));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {620, 1280}}));
-+    EXPECT_THAT(placement->rotation, Eq(90));
-+}
-+
-+TEST(UnderlayPlacement, turned_three_quarters_the_top_of_the_place_is_the_right_of_the_buffer)
-+{
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{0, -100}, {720, 1280}}, {}, false, 270, {1200, 2000});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 0, 1180, 720));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {720, 1180}}));
-+}
-+
-+TEST(UnderlayPlacement, turned_upside_down_the_left_of_the_place_is_the_right_of_the_buffer)
-+{
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{-80, -20}, {1280, 720}}, {}, false, 180, {2000, 1200});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 0, 1200, 700));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {1200, 700}}));
-+}
-+
-+TEST(UnderlayPlacement, mirrored_the_left_of_the_place_is_the_right_of_the_buffer)
-+{
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{-80, 0}, {1280, 720}}, {}, true, 0, {2000, 1200});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(0, 0, 1200, 720));
-+    EXPECT_TRUE(placement->mirrored);
-+}
-+
-+TEST(UnderlayPlacement, mirrored_and_turned_a_quarter_the_bottom_of_the_place_is_the_left_of_the_buffer)
-+{
-+    // Flipped first, then turned: the buffer's left edge ends at the bottom
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{0, 820}, {720, 1280}}, {}, true, 90, {1200, 2000});
-+
-+    ASSERT_TRUE(placement.has_value());
-+    EXPECT_THAT(*placement, IsSource(100, 0, 1180, 720));
-+    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 820}, {720, 1180}}));
-+}
-+
-+TEST(UnderlayPlacement, nothing_for_other_turns_or_what_is_off_the_output)
-+{
-+    EXPECT_FALSE(mga::place_underlay({1280, 720}, {{0, 0}, {1280, 720}}, {}, false, 45, {2000, 1200}).has_value());
-+    EXPECT_FALSE(mga::place_underlay({1280, 720}, {{2000, 0}, {1280, 720}}, {}, false, 90, {2000, 1200}).has_value());
-+    EXPECT_FALSE(mga::place_underlay({0, 720}, {{0, 0}, {1280, 720}}, {}, false, 0, {2000, 1200}).has_value());
-+}
-+
-+TEST(UnderlayPlacement, an_upright_placement_is_the_planes_source_and_destination)
-+{
-+    mga::UnderlayPlacement const placement{{{0.5, 8}, {1919.5, 1080}}, {{40, 60}, {1920, 1080}}, false, 0};
-+
-+    auto const underlay = mga::underlay_for(placement);
-+
-+    ASSERT_TRUE(underlay.has_value());
-+    EXPECT_THAT(underlay->src_x, Eq(0x8000u));
-+    EXPECT_THAT(underlay->src_y, Eq(8u << 16));
-+    EXPECT_THAT(underlay->src_w, Eq((1919u << 16) + 0x8000u));
-+    EXPECT_THAT(underlay->src_h, Eq(1080u << 16));
-+    EXPECT_THAT(underlay->crtc_x, Eq(40));
-+    EXPECT_THAT(underlay->crtc_y, Eq(60));
-+    EXPECT_THAT(underlay->crtc_w, Eq(1920u));
-+    EXPECT_THAT(underlay->crtc_h, Eq(1080u));
-+    EXPECT_THAT(underlay->in_fence_fd, Eq(-1));
-+    EXPECT_THAT(underlay->color_encoding, Eq(0u));
-+}
-+
-+TEST(UnderlayPlacement, a_plane_neither_mirrors_nor_turns)
-+{
-+    EXPECT_FALSE(mga::underlay_for({{{0, 0}, {1280, 720}}, {{0, 0}, {1280, 720}}, true, 0}).has_value());
-+    EXPECT_FALSE(mga::underlay_for({{{0, 0}, {1280, 720}}, {{0, 0}, {720, 1280}}, false, 90}).has_value());
-+}
-+
-+TEST(UnderlayPlacement, a_converted_buffer_fills_its_destination_whole)
-+{
-+    auto const underlay = mga::underlay_filling({720, 1180}, {{0, 820}, {720, 1180}});
-+
-+    EXPECT_THAT(underlay.src_x, Eq(0u));
-+    EXPECT_THAT(underlay.src_y, Eq(0u));
-+    EXPECT_THAT(underlay.src_w, Eq(720u << 16));
-+    EXPECT_THAT(underlay.src_h, Eq(1180u << 16));
-+    EXPECT_THAT(underlay.crtc_x, Eq(0));
-+    EXPECT_THAT(underlay.crtc_y, Eq(820));
-+    EXPECT_THAT(underlay.crtc_w, Eq(720u));
-+    EXPECT_THAT(underlay.crtc_h, Eq(1180u));
-+}
-+
-+TEST(UnderlayPlacement, a_part_that_ends_at_the_buffers_edge_ends_there_in_fixed_point_too)
-+{
-+    // Thirds: neither the left edge nor the width is a whole number of 65536ths
-+    auto const placement =
-+        mga::place_underlay({1280, 720}, {{-100, -100}, {300, 300}}, {}, false, 0, {2000, 1200});
-+    ASSERT_TRUE(placement.has_value());
-+
-+    auto const underlay = mga::underlay_for(*placement);
-+
-+    ASSERT_TRUE(underlay.has_value());
-+    EXPECT_THAT(uint64_t{underlay->src_x} + underlay->src_w, Eq(uint64_t{1280} << 16));
-+    EXPECT_THAT(uint64_t{underlay->src_y} + underlay->src_h, Eq(uint64_t{720} << 16));
-+}
++    std::vector<std::unique_ptr<TestFence>> fences;
++    std::vector<std::shared_ptr<StubProtectedBuffer>> buffers;
++    std::vector<uin
