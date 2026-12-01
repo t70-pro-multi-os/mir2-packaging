@@ -2501,4 +2501,792 @@ Last-Update: 2026-12-02
 +
 +    std::vector<std::unique_ptr<TestFence>> fences;
 +    std::vector<std::shared_ptr<StubProtectedBuffer>> buffers;
-+    std::vector<uin
++    std::vector<uint32_t> on_plane;
++    ON_CALL(*output, page_flip_with_underlay(_, _)).WillByDefault(
++        [&](auto const&, mga::Underlay const& underlay)
++        {
++            on_plane.push_back(underlay.fb_id);
++            return true;
++        });
++    ON_CALL(*output, page_flip(_)).WillByDefault(
++        [&](auto const&)
++        {
++            on_plane.push_back(0);
++            return true;
++        });
++
++    for (auto frame = 1; frame <= 6; ++frame)
++    {
++        // A blitter that takes longer than a frame: done with the buffer before this one, not with this one
++        if (!fences.empty())
++            fences.back()->signal();
++        fences.push_back(std::make_unique<TestFence>());
++        module.result.fence_fd = fences.back()->fence;
++        buffers.push_back(make_decoder_buffer(40 + frame));
++        EXPECT_TRUE(passthrough->place_below(element(buffers.back(), place), placed())) << frame;
++        post_frame(*sink, 10 + frame);
++        EXPECT_THAT(buffers.back()->times_consumed, Eq(1)) << frame;
++        // On screen, waiting to be complete, and (while the next is made) the newest: never more
++        EXPECT_THAT(module.converts - static_cast<int>(module.released.size()), Le(3)) << frame;
++    }
++
++    // Nothing for the first frame; from then on each buffer, in order, a frame after it was passed
++    EXPECT_THAT(on_plane, ElementsAre(0u, 55u, 56u, 57u, 58u, 59u));
++    EXPECT_THAT(module.released, ElementsAre(1u, 2u, 3u, 4u));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_newer_buffer_that_is_complete_goes_before_an_older_one_that_is_not)
++{
++    FakeConverterModule module;
++    module.count_cookies = true;
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    TestFence never;
++    module.result.fence_fd = never.fence;
++    auto const first = make_decoder_buffer(29);
++    ASSERT_TRUE(passthrough->place_below(element(first, place), placed()));
++    module.result.fence_fd = -1;
++    // Nothing before it: this frame's hole is empty
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    post_frame(*sink, 2);
++    Mock::VerifyAndClearExpectations(output.get());
++
++    auto const second = make_decoder_buffer(30);
++    ASSERT_TRUE(passthrough->place_below(element(second, place), placed()));
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlayOf(56))).WillOnce(Return(true));
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    post_frame(*sink, 3);
++
++    // The one that was never complete went back unshown
++    EXPECT_THAT(module.released, ElementsAre(1u));
++    EXPECT_TRUE(never.closed());
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_buffer_incomplete_for_too_long_does_not_keep_the_next_ones_waiting)
++{
++    FakeConverterModule module;
++    module.count_cookies = true;
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    TestFence never;
++    module.result.fence_fd = never.fence;
++    auto const first = make_decoder_buffer(29);
++    ASSERT_TRUE(passthrough->place_below(element(first, place), placed()));
++    post_frame(*sink, 2);
++
++    // A blitter that hangs on one buffer
++    std::this_thread::sleep_for(std::chrono::milliseconds{120});
++
++    TestFence fence;
++    module.result.fence_fd = fence.fence;
++    auto const second = make_decoder_buffer(30);
++    ASSERT_TRUE(passthrough->place_below(element(second, place), placed()));
++    module.result.fence_fd = -1;
++    post_frame(*sink, 3);
++    // The second is the one that waits now; the first went back
++    EXPECT_THAT(module.released, ElementsAre(1u));
++    EXPECT_FALSE(fence.closed());
++
++    fence.signal();
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(4), IsUnderlayOf(56))).WillOnce(Return(true));
++    EXPECT_TRUE(passthrough->place_below(element(second, place), placed()));
++    EXPECT_THAT(module.converts, Eq(2));
++    post_frame(*sink, 4);
++    Mock::VerifyAndClearExpectations(output.get());
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, buffers_that_are_never_complete_are_given_up_after_a_second_of_frames)
++{
++    FakeConverterModule module;
++    TestFence never;
++    module.make_fence = [&] { return dup(never.fence); };
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip(_)).Times(60).WillRepeatedly(Return(true));
++    for (auto frame = 1; frame <= 60; ++frame)
++    {
++        // Late is not refused: asked for as ever
++        EXPECT_TRUE(passthrough->place_below(element(make_decoder_buffer(100 + frame), place), placed())) << frame;
++        post_frame(*sink, 1 + frame);
++        EXPECT_THAT(module.converts - static_cast<int>(module.released.size()), Le(3)) << frame;
++    }
++    Mock::VerifyAndClearExpectations(output.get());
++    // Nothing is waited for any more, and the converter has everything back
++    EXPECT_THAT(static_cast<int>(module.released.size()), Eq(module.converts));
++
++    // A blitter that has stopped finishing is left alone for a while, like one that fails
++    auto const converts = module.converts;
++    for (auto i = 0; i != 60; ++i)
++    {
++        EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(200 + i), place), placed())) << i;
++    }
++    EXPECT_THAT(module.converts, Eq(converts));
++    EXPECT_TRUE(passthrough->place_below(element(make_decoder_buffer(300), place), placed()));
++    EXPECT_THAT(module.converts, Eq(converts + 1));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, one_failed_flip_costs_a_video_no_refusals)
++{
++    auto [sink, passthrough] = make_passthrough_sink();
++    // The first buffer's flip fails once (the kernel was busy)
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).WillOnce(Return(false)).WillRepeatedly(Return(true));
++
++    auto shown = 0;
++    auto refused = 0;
++    for (auto frame = 0; frame < 70; ++frame)
++    {
++        auto const buffer = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 23);
++        if (passthrough->pass_below(element(buffer, place)))
++            ++shown;
++        else
++            ++refused;
++        post_frame(*sink, 100 + frame);
++    }
++    EXPECT_THAT(refused, Eq(0));
++    EXPECT_THAT(shown, Eq(70));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_picture_before_stays_when_the_flip_of_the_next_buffer_fails)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++    Mock::VerifyAndClearExpectations(output.get());
++
++    auto const next = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
++    ASSERT_TRUE(passthrough->pass_below({{next, place}}));
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlayOf(56))).WillOnce(Return(false));
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlayOf(55))).WillOnce(Return(true));
++    }
++    EXPECT_CALL(*output, page_flip(_)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++    post_frame(*sink, 3);
++    EXPECT_THAT(next->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // And the next buffer goes up with the frame after
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    ASSERT_TRUE(passthrough->pass_below({{next, place}}));
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(4), IsUnderlayOf(56))).WillOnce(Return(true));
++        EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    }
++    post_frame(*sink, 4);
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_buffer_whose_flips_keep_failing_is_refused_after_a_few)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ON_CALL(*output, page_flip_with_underlay(_, _)).WillByDefault(Return(false));
++
++    // Twice the buffer is kept and tried again
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++    for (auto frame = 2; frame <= 3; ++frame)
++    {
++        EXPECT_TRUE(passthrough->pass_below({{video, place}})) << frame;
++        post_frame(*sink, frame);
++    }
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // The third failure is the last
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    post_frame(*sink, 4);
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    for (auto i = 0; i != 60; ++i)
++    {
++        EXPECT_FALSE(passthrough->pass_below({{video, place}})) << i;
++    }
++    Mock::VerifyAndClearExpectations(&mock_drm);
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_on_the_plane_stays_while_no_commit_took_it_off)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++    Mock::VerifyAndClearExpectations(output.get());
++
++    // The next frame: the flip with the buffer, the plain flip and the modeset all fail
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).WillOnce(Return(false));
++    EXPECT_CALL(*output, page_flip(_)).WillOnce(Return(false));
++    EXPECT_CALL(*output, set_crtc(_)).WillOnce(Return(false));
++    // Removing a framebuffer that is on a plane switches the plane off
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 3);
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // It goes when a commit takes it off
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip(IsFramebuffer(4))).WillOnce(Return(true));
++        EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    }
++    EXPECT_TRUE(passthrough->pass_below({}));
++    post_frame(*sink, 4);
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++/* Protected content stays in protected memory */
++TEST_F(AtomicDisplaySinkPassthrough, a_protected_buffer_converted_into_ordinary_memory_goes_on_no_plane)
++{
++    FakeConverterModule module;
++    // A module that blits a secure decoder's output into the ordinary heap
++    module.result_protection = mg::DmabufProtection::not_protected;
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++    auto const decoded = make_decoder_buffer();
++    ASSERT_TRUE(decoded->is_protected());
++
++    // Its result is not imported, made a framebuffer of, or asked about
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++
++    EXPECT_FALSE(passthrough->place_below(element(decoded, place), placed()));
++    EXPECT_THAT(module.converts, Eq(1));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++
++    // The frame goes alone: a black area
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    post_frame(*sink, 2);
++
++    // And such a module is not asked frame after frame
++    for (auto i = 0; i != 60; ++i)
++    {
++        EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
++    }
++    EXPECT_THAT(module.converts, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_result_that_cannot_be_told_to_be_protected_goes_on_no_plane_either)
++{
++    FakeConverterModule module;
++    module.result_protection = mg::DmabufProtection::unknown;
++    use_converter(module);
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->place_below(element(make_decoder_buffer(), place), placed()));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
+--- a/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
++#include <map>
+ #include <unistd.h>
+ 
+ #include <gtest/gtest.h>
+@@ -90,19 +91,38 @@ struct ProtectedBufferConverter : Test
+         module.result.cookie = 0xc00c1e;
+     }
+ 
++    /* A converter of the module, told by the test what the memory behind the result's fds is
++     * (they are numbers here, not files the kernel could be asked about)
++     */
++    auto make_converter() -> std::shared_ptr<mga::ProtectedBufferConverter>
++    {
++        return std::make_shared<mga::ProtectedBufferConverter>(
++            module.functions(),
++            [this](int fd)
++            {
++                asked_about.push_back(fd);
++                auto const found = protection.find(fd);
++                return found != protection.end() ? found->second : mg::DmabufProtection::protected_memory;
++            });
++    }
++
+     FakeModule module;
++    std::map<int, mg::DmabufProtection> protection;
++    std::vector<int> asked_about;
+     mg::ClientBufferPassthrough::DmabufDescription source;
+     std::vector<uint32_t> const formats{DRM_FORMAT_XRGB8888, DRM_FORMAT_YUYV};
++    /* The whole buffer, upright, 1280x720 on screen */
++    mga::UnderlayPlacement const whole{{{0, 0}, {1920, 1088}}, {{100, 200}, {1280, 720}}, false, 0};
+ };
+ }
+ 
+ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
+ {
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     mga::ProtectedBufferConverter::Converted converted;
+ 
+     ASSERT_THAT(
+-        converter->convert(source, {1280, 720}, formats, converted),
++        converter->convert(source, true, whole, formats, converted),
+         Eq(mga::ProtectedBufferConverter::Outcome::converted));
+ 
+     EXPECT_THAT(module.request.source.width, Eq(1920u));
+@@ -115,19 +135,65 @@ TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
+     EXPECT_THAT(module.request.source.fds[2], Eq(-1));
+     EXPECT_THAT(module.request.source.offsets[1], Eq(1920u * 1088u));
+     EXPECT_THAT(module.request.source.strides[1], Eq(1920u));
++    EXPECT_THAT(module.request.is_protected, Eq(1u));
++    EXPECT_THAT(module.request.crop_x, Eq(0u));
++    EXPECT_THAT(module.request.crop_y, Eq(0u));
++    EXPECT_THAT(module.request.crop_w, Eq(1920u << 16));
++    EXPECT_THAT(module.request.crop_h, Eq(1088u << 16));
++    EXPECT_THAT(module.request.mirrored, Eq(0u));
++    EXPECT_THAT(module.request.rotation, Eq(0u));
+     EXPECT_THAT(module.request.width, Eq(1280u));
+     EXPECT_THAT(module.request.height, Eq(720u));
+-    EXPECT_THAT(module.request.rotation, Eq(0u));
+     EXPECT_THAT(module.request_formats, ElementsAreArray(formats));
+ }
+ 
++TEST_F(ProtectedBufferConverter, asks_the_module_for_the_part_of_the_buffer_turned_as_placed)
++{
++    auto const converter = make_converter();
++    mga::ProtectedBufferConverter::Converted converted;
++    // A decoder's 1920x1080 picture in its 1920x1088 buffer, less half a pixel at the left, on its side
++    mga::UnderlayPlacement const turned{{{0.5, 0}, {1919.5, 1080}}, {{0, 0}, {720, 1280}}, true, 270};
++
++    ASSERT_THAT(
++        converter->convert(source, false, turned, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++
++    EXPECT_THAT(module.request.is_protected, Eq(0u));
++    EXPECT_THAT(module.request.crop_x, Eq(0x8000u));
++    EXPECT_THAT(module.request.crop_y, Eq(0u));
++    EXPECT_THAT(module.request.crop_w, Eq((1919u << 16) + 0x8000u));
++    EXPECT_THAT(module.request.crop_h, Eq(1080u << 16));
++    EXPECT_THAT(module.request.mirrored, Eq(1u));
++    EXPECT_THAT(module.request.rotation, Eq(270u));
++    EXPECT_THAT(module.request.width, Eq(720u));
++    EXPECT_THAT(module.request.height, Eq(1280u));
++}
++
++TEST_F(ProtectedBufferConverter, gives_how_the_module_says_its_ycbcr_is_encoded)
++{
++    module.result.buffer.format = DRM_FORMAT_YUYV;
++    module.result.buffer.strides[0] = 1280 * 2;
++    module.result.color_encoding = MIR_PROTECTED_BUFFER_COLOR_ENCODING_BT709;
++    module.result.color_range = MIR_PROTECTED_BUFFER_COLOR_RANGE_LIMITED;
++    auto const converter = make_converter();
++    mga::ProtectedBufferConverter::Converted converted;
++
++    ASSERT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++
++    EXPECT_THAT(converted.description.format, Eq(uint32_t{DRM_FORMAT_YUYV}));
++    EXPECT_THAT(converted.color_encoding, Eq(uint32_t{MIR_PROTECTED_BUFFER_COLOR_ENCODING_BT709}));
++    EXPECT_THAT(converted.color_range, Eq(uint32_t{MIR_PROTECTED_BUFFER_COLOR_RANGE_LIMITED}));
++}
++
+ TEST_F(ProtectedBufferConverter, gives_the_modules_buffer_and_returns_it_when_let_go)
+ {
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     {
+         mga::ProtectedBufferConverter::Converted converted;
+         ASSERT_THAT(
+-            converter->convert(source, {1280, 720}, formats, converted),
++            converter->convert(source, true, whole, formats, converted),
+             Eq(mga::ProtectedBufferConverter::Outcome::converted));
+ 
+         EXPECT_THAT(converted.description.width, Eq(1280u));
+@@ -154,11 +220,11 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
+     mir::Fd const other_end{fds[0]};
+     module.result.fence_fd = fds[1];
+ 
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     {
+         mga::ProtectedBufferConverter::Converted converted;
+         ASSERT_THAT(
+-            converter->convert(source, {1280, 720}, formats, converted),
++            converter->convert(source, true, whole, formats, converted),
+             Eq(mga::ProtectedBufferConverter::Outcome::converted));
+         EXPECT_THAT(static_cast<int>(converted.fence), Eq(fds[1]));
+     }
+@@ -169,11 +235,11 @@ TEST_F(ProtectedBufferConverter, takes_over_the_fence)
+ TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
+ {
+     module.outcome = MIR_PROTECTED_BUFFER_AS_IT_IS;
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     mga::ProtectedBufferConverter::Converted converted;
+ 
+     EXPECT_THAT(
+-        converter->convert(source, {1280, 720}, formats, converted),
++        converter->convert(source, true, whole, formats, converted),
+         Eq(mga::ProtectedBufferConverter::Outcome::as_it_is));
+     EXPECT_THAT(converted.hold, IsNull());
+     EXPECT_THAT(module.released, IsEmpty());
+@@ -182,11 +248,11 @@ TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
+ TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
+ {
+     module.outcome = -EIO;
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     mga::ProtectedBufferConverter::Converted converted;
+ 
+     EXPECT_THAT(
+-        converter->convert(source, {1280, 720}, formats, converted),
++        converter->convert(source, true, whole, formats, converted),
+         Eq(mga::ProtectedBufferConverter::Outcome::failed));
+     EXPECT_THAT(converted.hold, IsNull());
+     EXPECT_THAT(module.released, IsEmpty());
+@@ -195,11 +261,11 @@ TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
+ TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
+ {
+     module.result.buffer.num_planes = 0;
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     mga::ProtectedBufferConverter::Converted converted;
+ 
+     EXPECT_THAT(
+-        converter->convert(source, {1280, 720}, formats, converted),
++        converter->convert(source, true, whole, formats, converted),
+         Eq(mga::ProtectedBufferConverter::Outcome::failed));
+     EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
+ }
+@@ -207,11 +273,11 @@ TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
+ TEST_F(ProtectedBufferConverter, the_module_is_not_asked_about_buffers_without_planes)
+ {
+     source.planes.clear();
+-    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    auto const converter = make_converter();
+     mga::ProtectedBufferConverter::Converted converted;
+ 
+     EXPECT_THAT(
+-        converter->convert(source, {1280, 720}, formats, converted),
++        converter->convert(source, true, whole, formats, converted),
+         Eq(mga::ProtectedBufferConverter::Outcome::failed));
+     EXPECT_THAT(module.converts, Eq(0));
+ }
+@@ -220,10 +286,10 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
+ {
+     std::shared_ptr<void> hold;
+     {
+-        auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++        auto const converter = make_converter();
+         mga::ProtectedBufferConverter::Converted converted;
+         ASSERT_THAT(
+-            converter->convert(source, {1280, 720}, formats, converted),
++            converter->convert(source, true, whole, formats, converted),
+             Eq(mga::ProtectedBufferConverter::Outcome::converted));
+         hold = converted.hold;
+     }
+@@ -234,3 +300,116 @@ TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
+     EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
+     EXPECT_TRUE(module.destroyed);
+ }
++
++TEST_F(ProtectedBufferConverter, the_part_asked_for_never_ends_past_the_buffers_edge)
++{
++    auto const converter = make_converter();
++    mga::ProtectedBufferConverter::Converted converted;
++    // Two thirds of the buffer, from a third in: neither edge nor size is a whole number of 65536ths
++    auto const placement =
++        mga::place_underlay({1920, 1088}, {{-100, -100}, {300, 300}}, {}, false, 0, {2000, 1200});
++    ASSERT_TRUE(placement.has_value());
++
++    ASSERT_THAT(
++        converter->convert(source, true, *placement, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++
++    EXPECT_THAT(uint64_t{module.request.crop_x} + module.request.crop_w, Eq(uint64_t{1920} << 16));
++    EXPECT_THAT(uint64_t{module.request.crop_y} + module.request.crop_h, Eq(uint64_t{1088} << 16));
++}
++
++TEST_F(ProtectedBufferConverter, the_result_of_a_protected_buffer_must_be_protected_memory)
++{
++    auto const converter = make_converter();
++    module.result.buffer.num_planes = 2;
++    module.result.buffer.fds[1] = 24;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    ASSERT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++    // Every plane of the result was asked about, and nothing of the source (it is what it is)
++    EXPECT_THAT(asked_about, ElementsAre(23, 24));
++    EXPECT_THAT(module.released, IsEmpty());
++}
++
++TEST_F(ProtectedBufferConverter, a_result_of_ordinary_memory_for_a_protected_buffer_is_given_back_unshown)
++{
++    auto const converter = make_converter();
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const other_end{fds[0]};
++    module.result.fence_fd = fds[1];
++    // As a module that blits into the ordinary heap would give
++    protection[23] = mg::DmabufProtection::not_protected;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++
++    // Nothing of it is left for a plane, and the module has it back, fence and all
++    EXPECT_THAT(converted.description.planes, IsEmpty());
++    EXPECT_THAT(converted.hold, IsNull());
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++    EXPECT_THAT(fcntl(fds[1], F_GETFD), Eq(-1));
++}
++
++TEST_F(ProtectedBufferConverter, one_plane_of_ordinary_memory_is_enough_to_refuse_the_result)
++{
++    auto const converter = make_converter();
++    module.result.buffer.num_planes = 2;
++    module.result.buffer.fds[1] = 24;
++    protection[24] = mg::DmabufProtection::not_protected;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
++
++TEST_F(ProtectedBufferConverter, a_result_that_cannot_be_told_to_be_protected_is_not_taken_for_protected)
++{
++    auto const converter = make_converter();
++    // The kernel could not be asked (no file descriptor left, say)
++    protection[23] = mg::DmabufProtection::unknown;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
++
++TEST_F(ProtectedBufferConverter, the_result_of_an_ordinary_buffer_may_be_ordinary_memory)
++{
++    auto const converter = make_converter();
++    protection[23] = mg::DmabufProtection::not_protected;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, false, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++    EXPECT_THAT(asked_about, IsEmpty());
++    EXPECT_THAT(module.released, IsEmpty());
++}
++
++TEST_F(ProtectedBufferConverter, the_kernel_is_asked_about_a_result_when_nobody_else_is_named)
++{
++    /* The converter as the display makes it: the result's fd is whatever the
++     * module says, and here it is a pipe, which is nobody's protected memory.
++     */
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const read_end{fds[0]};
++    mir::Fd const write_end{fds[1]};
++    module.result.buffer.fds[0] = read_end;
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, true, whole, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::unprotected));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
+--- a/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
+@@ -202,3 +202,172 @@ TEST(UnderlayGeometry, nothing_for_an_empty_buffer_or_place)
+     EXPECT_FALSE(mga::underlay_geometry({0, 720}, {{0, 0}, {1280, 720}}, {2000, 1200}).has_value());
+     EXPECT_FALSE(mga::underlay_geometry({1280, 720}, {{0, 0}, {0, 720}}, {2000, 1200}).has_value());
+ }
++
++namespace
++{
++MATCHER_P4(IsSource, x, y, w, h, "")
++{
++    auto const near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
++    return near(arg.source.top_left.x.as_value(), x) && near(arg.source.top_left.y.as_value(), y) &&
++        near(arg.source.size.width.as_value(), w) && near(arg.source.size.height.as_value(), h);
++}
++}
++
++TEST(UnderlayPlacement, a_whole_upright_buffer_fills_its_place)
++{
++    auto const placement = mga::place_underlay({1920, 1080}, {{100, 200}, {1280, 720}}, {}, false, 0, {2000, 1200});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 0, 1920, 1080));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{100, 200}, {1280, 720}}));
++    EXPECT_FALSE(placement->mirrored);
++    EXPECT_THAT(placement->rotation, Eq(0));
++}
++
++TEST(UnderlayPlacement, only_the_source_rectangle_of_the_buffer_is_shown)
++{
++    // A decoder's 1920x1080 picture in its 1920x1088 buffer
++    auto const placement =
++        mga::place_underlay({1920, 1088}, {{0, 0}, {1920, 1080}}, {{0, 0}, {1920, 1080}}, false, 0, {2000, 1200});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 0, 1920, 1080));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {1920, 1080}}));
++}
++
++TEST(UnderlayPlacement, a_source_rectangle_is_cut_to_the_buffer)
++{
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{0, 0}, {1280, 720}}, {{-10, 700}, {1300, 40}}, false, 0, {2000, 1200});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 700, 1280, 20));
++
++    EXPECT_FALSE(
++        mga::place_underlay({1280, 720}, {{0, 0}, {1280, 720}}, {{1280, 0}, {10, 10}}, false, 0, {2000, 1200})
++            .has_value());
++}
++
++TEST(UnderlayPlacement, the_part_off_the_output_is_cut_from_the_source_in_proportion)
++{
++    // Half size, a quarter of it off the left edge, 40 rows off the bottom
++    auto const placement =
++        mga::place_underlay({1920, 1080}, {{-240, 700}, {960, 540}}, {}, false, 0, {2000, 1200});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(480, 0, 1440, 1000));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 700}, {720, 500}}));
++}
++
++TEST(UnderlayPlacement, turned_a_quarter_clockwise_the_left_of_the_place_is_the_bottom_of_the_buffer)
++{
++    // 1280x720 on its side in a 720x1280 box, 100 columns off the left edge
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{-100, 0}, {720, 1280}}, {}, false, 90, {1200, 2000});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 0, 1280, 620));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {620, 1280}}));
++    EXPECT_THAT(placement->rotation, Eq(90));
++}
++
++TEST(UnderlayPlacement, turned_three_quarters_the_top_of_the_place_is_the_right_of_the_buffer)
++{
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{0, -100}, {720, 1280}}, {}, false, 270, {1200, 2000});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 0, 1180, 720));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {720, 1180}}));
++}
++
++TEST(UnderlayPlacement, turned_upside_down_the_left_of_the_place_is_the_right_of_the_buffer)
++{
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{-80, -20}, {1280, 720}}, {}, false, 180, {2000, 1200});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 0, 1200, 700));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 0}, {1200, 700}}));
++}
++
++TEST(UnderlayPlacement, mirrored_the_left_of_the_place_is_the_right_of_the_buffer)
++{
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{-80, 0}, {1280, 720}}, {}, true, 0, {2000, 1200});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(0, 0, 1200, 720));
++    EXPECT_TRUE(placement->mirrored);
++}
++
++TEST(UnderlayPlacement, mirrored_and_turned_a_quarter_the_bottom_of_the_place_is_the_left_of_the_buffer)
++{
++    // Flipped first, then turned: the buffer's left edge ends at the bottom
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{0, 820}, {720, 1280}}, {}, true, 90, {1200, 2000});
++
++    ASSERT_TRUE(placement.has_value());
++    EXPECT_THAT(*placement, IsSource(100, 0, 1180, 720));
++    EXPECT_THAT(placement->destination, Eq(geom::Rectangle{{0, 820}, {720, 1180}}));
++}
++
++TEST(UnderlayPlacement, nothing_for_other_turns_or_what_is_off_the_output)
++{
++    EXPECT_FALSE(mga::place_underlay({1280, 720}, {{0, 0}, {1280, 720}}, {}, false, 45, {2000, 1200}).has_value());
++    EXPECT_FALSE(mga::place_underlay({1280, 720}, {{2000, 0}, {1280, 720}}, {}, false, 90, {2000, 1200}).has_value());
++    EXPECT_FALSE(mga::place_underlay({0, 720}, {{0, 0}, {1280, 720}}, {}, false, 0, {2000, 1200}).has_value());
++}
++
++TEST(UnderlayPlacement, an_upright_placement_is_the_planes_source_and_destination)
++{
++    mga::UnderlayPlacement const placement{{{0.5, 8}, {1919.5, 1080}}, {{40, 60}, {1920, 1080}}, false, 0};
++
++    auto const underlay = mga::underlay_for(placement);
++
++    ASSERT_TRUE(underlay.has_value());
++    EXPECT_THAT(underlay->src_x, Eq(0x8000u));
++    EXPECT_THAT(underlay->src_y, Eq(8u << 16));
++    EXPECT_THAT(underlay->src_w, Eq((1919u << 16) + 0x8000u));
++    EXPECT_THAT(underlay->src_h, Eq(1080u << 16));
++    EXPECT_THAT(underlay->crtc_x, Eq(40));
++    EXPECT_THAT(underlay->crtc_y, Eq(60));
++    EXPECT_THAT(underlay->crtc_w, Eq(1920u));
++    EXPECT_THAT(underlay->crtc_h, Eq(1080u));
++    EXPECT_THAT(underlay->in_fence_fd, Eq(-1));
++    EXPECT_THAT(underlay->color_encoding, Eq(0u));
++}
++
++TEST(UnderlayPlacement, a_plane_neither_mirrors_nor_turns)
++{
++    EXPECT_FALSE(mga::underlay_for({{{0, 0}, {1280, 720}}, {{0, 0}, {1280, 720}}, true, 0}).has_value());
++    EXPECT_FALSE(mga::underlay_for({{{0, 0}, {1280, 720}}, {{0, 0}, {720, 1280}}, false, 90}).has_value());
++}
++
++TEST(UnderlayPlacement, a_converted_buffer_fills_its_destination_whole)
++{
++    auto const underlay = mga::underlay_filling({720, 1180}, {{0, 820}, {720, 1180}});
++
++    EXPECT_THAT(underlay.src_x, Eq(0u));
++    EXPECT_THAT(underlay.src_y, Eq(0u));
++    EXPECT_THAT(underlay.src_w, Eq(720u << 16));
++    EXPECT_THAT(underlay.src_h, Eq(1180u << 16));
++    EXPECT_THAT(underlay.crtc_x, Eq(0));
++    EXPECT_THAT(underlay.crtc_y, Eq(820));
++    EXPECT_THAT(underlay.crtc_w, Eq(720u));
++    EXPECT_THAT(underlay.crtc_h, Eq(1180u));
++}
++
++TEST(UnderlayPlacement, a_part_that_ends_at_the_buffers_edge_ends_there_in_fixed_point_too)
++{
++    // Thirds: neither the left edge nor the width is a whole number of 65536ths
++    auto const placement =
++        mga::place_underlay({1280, 720}, {{-100, -100}, {300, 300}}, {}, false, 0, {2000, 1200});
++    ASSERT_TRUE(placement.has_value());
++
++    auto const underlay = mga::underlay_for(*placement);
++
++    ASSERT_TRUE(underlay.has_value());
++    EXPECT_THAT(uint64_t{underlay->src_x} + underlay->src_w, Eq(uint64_t{1280} << 16));
++    EXPECT_THAT(uint64_t{underlay->src_y} + underlay->src_h, Eq(uint64_t{720} << 16));
++}
