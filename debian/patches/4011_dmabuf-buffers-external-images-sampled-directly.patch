@@ -1,0 +1,82 @@
+Description: linux-dmabuf buffers: external (YUV) images offered for direct sampling
+ A dma-buf in a format the driver imports as external-only (a video
+ decoder's NV12, and on panfrost NV12 with DRM_FORMAT_MOD_MTK_16L_32S_TILE)
+ is bound to GL_TEXTURE_EXTERNAL_OES, and Mir's renderer samples it with the
+ samplerExternalOES shader the texture gives it. A renderer with shaders of
+ its own had no way to know: qtmir's scene graph bound the texture name to
+ GL_TEXTURE_2D and sampled a sampler2D, which GL refuses.
+ .
+ DMABufTex now implements mir::graphics::gl::ExternalImageTexture (4005):
+ has_external_image() for an external-only format, external_tex_id() and
+ bind_external() for the texture. Nothing else changes: bind(), tex_id() and
+ shader() are as before, and there is no RGBA copy as libhybris Wayland
+ buffers have (the header says so).
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+---
+--- a/include/platform/mir/graphics/external_image_texture.h
++++ b/include/platform/mir/graphics/external_image_texture.h
+@@ -38,6 +38,13 @@ namespace gl
+  * Find it with dynamic_cast<ExternalImageTexture*>(texture). Off, every
+  * external image is copied when it arrives, as before, with the environment
+  * variable MIR_EXTERNAL_IMAGE_SAMPLING=0 (or false, no, off, rgba).
++ *
++ * A linux-dmabuf buffer in a format the driver imports as external-only
++ * (NV12 and the like) is one too, but has no RGBA copy: its Texture::shader()
++ * samples a samplerExternalOES, and Texture::bind() and Texture::tex_id()
++ * are the external texture itself. dynamic_cast<DMABufBuffer*>(
++ * buffer.native_buffer_base()) tells the two apart. The environment variable
++ * does not change these.
+  */
+ class ExternalImageTexture
+ {
+--- a/src/platform/graphics/linux_dmabuf.cpp
++++ b/src/platform/graphics/linux_dmabuf.cpp
+@@ -29,6 +29,7 @@
+ #include <mir/graphics/egl_extensions.h>
+ #include <mir/graphics/egl_error.h>
+ #include <mir/graphics/texture.h>
++#include <mir/graphics/external_image_texture.h>
+ #include <mir/graphics/program_factory.h>
+ #include <mir/graphics/buffer.h>
+ #include <mir/graphics/buffer_basic.h>
+@@ -963,7 +964,15 @@ GLuint get_tex_id()
+     return tex;
+ }
+ 
+-class DMABufTex : public mg::gl::Texture
++/*
++ * A format GL samples only through samplerExternalOES (a video decoder's YUV
++ * output, which the driver imports as external-only) is on
++ * GL_TEXTURE_EXTERNAL_OES, with the shader that goes with it. A renderer with
++ * shaders of its own (qtmir's scene graph) finds that out, and the texture to
++ * sample, through ExternalImageTexture. Unlike a libhybris Wayland buffer
++ * there is no RGBA copy: bind() and tex_id() are that same external texture.
++ */
++class DMABufTex : public mg::gl::Texture, public mg::gl::ExternalImageTexture
+ {
+ public:
+     DMABufTex(
+@@ -1039,6 +1048,21 @@ public:
+         return tex;
+     }
+ 
++    auto has_external_image() const -> bool override
++    {
++        return desc.target == GL_TEXTURE_EXTERNAL_OES;
++    }
++
++    auto external_tex_id() const -> GLuint override
++    {
++        return has_external_image() ? tex : 0;
++    }
++
++    void bind_external() override
++    {
++        glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
++    }
++
+     void add_syncpoint() override
+     {
+     }
