@@ -24,6 +24,15 @@ Description: linux-dmabuf: protected dma-bufs get no EGL image and can be passed
  The nested Wayland output (4002) refuses buffers that are dma-bufs: it has
  only android_wlegl for gralloc handles.
  .
+ Not being able to find out is not an answer of "not protected". When fdinfo
+ cannot be read (Mir out of file descriptors or memory, no /proc, a read that
+ fails; EINTR is retried) dmabuf_protection() says "unknown", and
+ is_protected_dmabuf() is true for it as for protected memory: the buffer is
+ kept from EGL and is black unless a plane shows it. A GPU driver may well
+ import a secure heap's memory (Mali is outside the IOMMU on MT6789), so the
+ import failing is nothing to rely on. A file that was read and has no
+ exporter (not a dma-buf) is not protected, as before.
+ .
  Buffers of any other exporter are handled exactly as before.
 Author: lexia lim <limlexia@gmail.com>
 Forwarded: no
@@ -112,7 +121,7 @@ Last-Update: 2026-12-02
  class ClientBufferPassthroughSink : public DisplayAllocator
 --- /dev/null
 +++ b/include/platform/mir/graphics/dmabuf_protection.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,82 @@
 +/*
 + * Copyright © 2026 lexia lim
 + *
@@ -166,7 +175,30 @@ Last-Update: 2026-12-02
 + */
 +auto is_protected_dmabuf_exporter(std::string_view exporter_name) -> bool;
 +
-+/** is_protected_dmabuf_exporter() of dmabuf_exporter_name(); false when that is unknown. */
++/** What can be said of the memory behind a file descriptor */
++enum class DmabufProtection
++{
++    /** Its exporter was read and is not one of protected memory, or the fd is no dma-buf at all */
++    not_protected,
++    /** Its exporter was read: memory of a secure heap */
++    protected_memory,
++    /**
++     * Its exporter could not be read (no file descriptor or memory left to
++     * open fdinfo with, no /proc, a read that failed): it may be protected
++     * memory. Whoever must keep protected memory from the GPU handles it as
++     * protected; whoever needs protected memory does not count it as such.
++     */
++    unknown
++};
++
++/** Reads the exporter of this fd (dmabuf_exporter_name()) and says what its memory is */
++auto dmabuf_protection(int fd) -> DmabufProtection;
++
++/**
++ * Whether this fd must be kept from EGL and the GPU: dmabuf_protection() is
++ * protected_memory, or unknown. A failure to find out is never an answer of
++ * "not protected".
++ */
 +auto is_protected_dmabuf(int fd) -> bool;
 +}
 +}
@@ -185,7 +217,7 @@ Last-Update: 2026-12-02
    egl_logger.cpp
 --- /dev/null
 +++ b/src/platform/graphics/dmabuf_protection.cpp
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,254 @@
 +/*
 + * Copyright © 2026 lexia lim
 + *
@@ -204,6 +236,11 @@ Last-Update: 2026-12-02
 +
 +#include <mir/graphics/dmabuf_protection.h>
 +
++#include <mir/errno_utils.h>
++#include <mir/log.h>
++
++#include <atomic>
++#include <cerrno>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <fcntl.h>
@@ -295,26 +332,98 @@ Last-Update: 2026-12-02
 +    return std::nullopt;
 +}
 +
-+auto mg::dmabuf_exporter_name(int fd) -> std::optional<std::string>
++namespace
++{
++enum class ExporterRead
++{
++    /* The text has an exp_name line */
++    found,
++    /* All of the text was read and has none: not a dma-buf (or not a file descriptor at all) */
++    none,
++    /* The text could not be read, or not all of it */
++    failed
++};
++
++/*
++ * The exporter's name of /proc/self/fdinfo/<fd>
++ *
++ * Reading can fail for reasons that have nothing to do with the buffer: the
++ * process is out of file descriptors (EMFILE), the system is (ENFILE), there
++ * is no memory, /proc is not there. That is not the same as "it has no
++ * exporter", and the callers must not take it for it.
++ */
++auto read_exporter_name(int fd, std::string& name, int& error) -> ExporterRead
 +{
 +    if (fd < 0)
-+        return std::nullopt;
++        return ExporterRead::none;
 +
 +    char path[64];
 +    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
-+    auto const info_fd = open(path, O_RDONLY | O_CLOEXEC);
++    int info_fd;
++    do
++    {
++        info_fd = open(path, O_RDONLY | O_CLOEXEC);
++    }
++    while (info_fd < 0 && errno == EINTR);
 +    if (info_fd < 0)
-+        return std::nullopt;
++    {
++        error = errno;
++        return ExporterRead::failed;
++    }
 +
 +    /* A dma-buf's fdinfo is a few short lines; the name is in the first ones. */
++    constexpr size_t most{16 * 1024};
 +    std::string text;
 +    char buffer[1024];
-+    ssize_t count;
-+    while (text.size() < 16 * sizeof(buffer) && (count = read(info_fd, buffer, sizeof(buffer))) > 0)
-+        text.append(buffer, static_cast<size_t>(count));
++    bool all_read{false};
++    while (text.size() < most)
++    {
++        auto const count = read(info_fd, buffer, sizeof(buffer));
++        if (count > 0)
++        {
++            text.append(buffer, static_cast<size_t>(count));
++        }
++        else if (count == 0)
++        {
++            all_read = true;
++            break;
++        }
++        else if (errno != EINTR)
++        {
++            error = errno;
++            close(info_fd);
++            return ExporterRead::failed;
++        }
++    }
 +    close(info_fd);
 +
-+    return dmabuf_exporter_name_from_fdinfo(text);
++    if (!all_read)
++    {
++        // Whole lines only: half a name is not the name
++        auto const last_line_end = text.rfind('\n');
++        text.resize(last_line_end == std::string::npos ? 0 : last_line_end + 1);
++    }
++    if (auto found = mg::dmabuf_exporter_name_from_fdinfo(text))
++    {
++        name = std::move(*found);
++        return ExporterRead::found;
++    }
++    if (!all_read)
++    {
++        error = EFBIG;
++        return ExporterRead::failed;
++    }
++    return ExporterRead::none;
++}
++}
++
++auto mg::dmabuf_exporter_name(int fd) -> std::optional<std::string>
++{
++    std::string name;
++    int error{0};
++    if (read_exporter_name(fd, name, error) == ExporterRead::found)
++        return name;
++    return std::nullopt;
 +}
 +
 +auto mg::is_protected_dmabuf_exporter(std::string_view exporter_name) -> bool
@@ -332,10 +441,36 @@ Last-Update: 2026-12-02
 +    return false;
 +}
 +
++auto mg::dmabuf_protection(int fd) -> DmabufProtection
++{
++    std::string name;
++    int error{0};
++    switch (read_exporter_name(fd, name, error))
++    {
++    case ExporterRead::found:
++        return is_protected_dmabuf_exporter(name) ? DmabufProtection::protected_memory : DmabufProtection::not_protected;
++    case ExporterRead::none:
++        return DmabufProtection::not_protected;
++    case ExporterRead::failed:
++        break;
++    }
++
++    /* Not once per buffer: where this happens it happens for all of them */
++    static std::atomic<int> logged{0};
++    if (logged.fetch_add(1) < 5)
++    {
++        mir::log_warning(
++            "Cannot read who exported a client's dma-buf (/proc/self/fdinfo/%d: %s): "
++            "it may be protected memory, and is kept from the GPU as if it were",
++            fd,
++            mir::errno_to_cstr(error));
++    }
++    return DmabufProtection::unknown;
++}
++
 +auto mg::is_protected_dmabuf(int fd) -> bool
 +{
-+    auto const name = dmabuf_exporter_name(fd);
-+    return name && is_protected_dmabuf_exporter(*name);
++    return dmabuf_protection(fd) != DmabufProtection::not_protected;
 +}
 --- a/src/platform/graphics/linux_dmabuf.cpp
 +++ b/src/platform/graphics/linux_dmabuf.cpp
@@ -394,8 +529,8 @@ Last-Update: 2026-12-02
  
 -    void validate_params(int32_t width, int32_t height, uint32_t format, uint32_t /*flags*/)
 +    /**
-+     * Whether any of the dma-bufs added so far is protected memory
-+     *
++     * Whether any of the dma-bufs added so far is protected memory, or may
++     * be (its exporter could not be read: see mg::is_protected_dmabuf()).
 +     * Such a buffer is not for EGL: it is not checked against the formats
 +     * EGL imports, and it is not imported.
 +     */
@@ -730,7 +865,7 @@ Last-Update: 2026-12-02
              std::move(on_consumed),
 --- a/src/platform/symbols.map
 +++ b/src/platform/symbols.map
-@@ -231,3 +231,11 @@ MIR_PLATFORM_2.28T70PRO1 {
+@@ -231,3 +231,12 @@ MIR_PLATFORM_2.28T70PRO1 {
      mir::graphics::client_buffer_passthrough_enabled*;
    };
  } MIR_PLATFORM_2.24;
@@ -739,6 +874,7 @@ Last-Update: 2026-12-02
 + global:
 +  extern "C++" {
 +    mir::graphics::dmabuf_exporter_name*;
++    mir::graphics::dmabuf_protection*;
 +    mir::graphics::is_protected_dmabuf*;
 +  };
 +} MIR_PLATFORM_2.28T70PRO1;
@@ -765,7 +901,7 @@ Last-Update: 2026-12-02
  add_dependencies(mir_unit_tests_atomic-kms GMock)
 --- /dev/null
 +++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_dmabuf.cpp
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,218 @@
 +/*
 + * Copyright © 2026 lexia lim
 + *
@@ -790,6 +926,7 @@ Last-Update: 2026-12-02
 +#include <linux/udmabuf.h>
 +#include <sys/ioctl.h>
 +#include <sys/mman.h>
++#include <sys/resource.h>
 +#include <unistd.h>
 +
 +#include <gtest/gtest.h>
@@ -885,9 +1022,89 @@ Last-Update: 2026-12-02
 +    mir::Fd const write_end{fds[1]};
 +
 +    EXPECT_THAT(mg::dmabuf_exporter_name(read_end), Eq(std::nullopt));
++    EXPECT_THAT(mg::dmabuf_protection(read_end), Eq(mg::DmabufProtection::not_protected));
 +    EXPECT_FALSE(mg::is_protected_dmabuf(read_end));
 +    EXPECT_THAT(mg::dmabuf_exporter_name(-1), Eq(std::nullopt));
++    EXPECT_THAT(mg::dmabuf_protection(-1), Eq(mg::DmabufProtection::not_protected));
 +    EXPECT_FALSE(mg::is_protected_dmabuf(-1));
++}
++
++namespace
++{
++/* No file descriptor can be opened while one of these lives: open() fails with EMFILE */
++class NoFileDescriptorsLeft
++{
++public:
++    NoFileDescriptorsLeft()
++    {
++        if (getrlimit(RLIMIT_NOFILE, &before) != 0)
++            return;
++        auto none = before;
++        none.rlim_cur = 0;
++        in_force = setrlimit(RLIMIT_NOFILE, &none) == 0;
++    }
++
++    ~NoFileDescriptorsLeft()
++    {
++        if (in_force)
++            setrlimit(RLIMIT_NOFILE, &before);
++    }
++
++    bool in_force{false};
++
++private:
++    rlimit before{};
++};
++}
++
++TEST(DmabufProtection, a_file_whose_exporter_cannot_be_read_is_not_taken_for_unprotected)
++{
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const read_end{fds[0]};
++    mir::Fd const write_end{fds[1]};
++    // Read without trouble, it is plainly no protected memory
++    ASSERT_THAT(mg::dmabuf_protection(read_end), Eq(mg::DmabufProtection::not_protected));
++
++    mg::DmabufProtection protection;
++    bool is_protected;
++    std::optional<std::string> name;
++    bool could_open_a_file;
++    {
++        NoFileDescriptorsLeft const exhausted;
++        ASSERT_TRUE(exhausted.in_force);
++        auto const any = open("/dev/null", O_RDONLY | O_CLOEXEC);
++        could_open_a_file = any >= 0;
++        if (any >= 0)
++            close(any);
++
++        protection = mg::dmabuf_protection(read_end);
++        is_protected = mg::is_protected_dmabuf(read_end);
++        name = mg::dmabuf_exporter_name(read_end);
++    }
++    ASSERT_FALSE(could_open_a_file);
++
++    // What it is could not be found out: that is not "not protected"
++    EXPECT_THAT(protection, Eq(mg::DmabufProtection::unknown));
++    EXPECT_TRUE(is_protected);
++    EXPECT_THAT(name, Eq(std::nullopt));
++
++    // And with file descriptors to be had again, the answer is the true one
++    EXPECT_THAT(mg::dmabuf_protection(read_end), Eq(mg::DmabufProtection::not_protected));
++    EXPECT_FALSE(mg::is_protected_dmabuf(read_end));
++}
++
++TEST(DmabufProtection, a_number_that_is_no_open_file_is_not_taken_for_unprotected)
++{
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    auto const closed = fds[0];
++    close(fds[0]);
++    close(fds[1]);
++
++    // Its fdinfo cannot be read: nothing is known of it
++    EXPECT_THAT(mg::dmabuf_protection(closed), Eq(mg::DmabufProtection::unknown));
++    EXPECT_TRUE(mg::is_protected_dmabuf(closed));
 +}
 +
 +TEST(DmabufProtection, reads_the_exporter_of_a_real_dmabuf)
@@ -900,5 +1117,6 @@ Last-Update: 2026-12-02
 +
 +    EXPECT_THAT(mg::dmabuf_exporter_name(dmabuf), Eq(std::optional<std::string>{"udmabuf"}));
 +    // By MIR_PROTECTED_DMABUF_EXPORTERS, set above
++    EXPECT_THAT(mg::dmabuf_protection(dmabuf), Eq(mg::DmabufProtection::protected_memory));
 +    EXPECT_TRUE(mg::is_protected_dmabuf(dmabuf));
 +}
