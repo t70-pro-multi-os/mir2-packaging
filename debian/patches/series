@@ -24,3 +24,4 @@
 3003_input-method-v2-grab-keyboard-while-inactive.patch
 4005_wayland-buffers-external-images-sampled-directly.patch
 0002_input-basic-seat-scale-touchscreen-events.patch
+4006_gbm-kms-initial-framebuffer-covers-the-mode.patch
