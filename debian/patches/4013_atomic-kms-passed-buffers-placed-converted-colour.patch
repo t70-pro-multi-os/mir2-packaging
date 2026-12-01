@@ -28,6 +28,9 @@ Description: atomic-kms: passed client buffers placed as the shell placed them
     requests: a video is a new buffer with every frame.
   - ProtectedBufferConverter::use_instance() replaces the module of the
     environment (tests).
+  - The log says when a buffer goes on the plane below and when none is
+    there any more, and, for the first ten of each, why a buffer was not
+    shown and what the kernel answered to an import or a framebuffer.
  .
  Nothing changes for a sink that was not asked for
  ClientBufferPassthroughSink.
@@ -283,7 +286,49 @@ Last-Update: 2026-12-02
      struct Configuration
 --- a/src/platforms/atomic-kms/server/kms/display_buffer.cpp
 +++ b/src/platforms/atomic-kms/server/kms/display_buffer.cpp
-@@ -518,6 +518,51 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
+@@ -418,6 +418,24 @@ auto const drm_format_mod_invalid = DRM_FORMAT_MOD_INVALID;
+ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufDescription const& buffer)
+     -> std::shared_ptr<uint32_t>
+ {
++    /* The kernel's reasons, for the first failures only: a video asks again about once a second */
++    static std::atomic<int> failures_logged{0};
++    auto const log_failure =
++        [&](char const* what, int error)
++        {
++            if (failures_logged.fetch_add(1) < 10)
++            {
++                mir::log_warning(
++                    "%s (%s %ux%u): %s (%i)",
++                    what,
++                    mg::DRMFormat{buffer.format}.name(),
++                    buffer.width,
++                    buffer.height,
++                    mir::errno_to_cstr(error),
++                    error);
++            }
++        };
++
+     if (buffer.planes.empty() || buffer.planes.size() > MAX_PLANES)
+     {
+         return {};
+@@ -446,7 +464,7 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
+     {
+         if (auto const err = drmPrimeFDToHandle(drm_fd, buffer.planes[i].fd, &handles[i]))
+         {
+-            mir::log_debug("Failed to import a dma-buf for a framebuffer: %s (%i)", mir::errno_to_cstr(-err), -err);
++            log_failure("Failed to import a client's dma-buf on the display device", -err);
+             handles[i] = 0;
+             close_handles();
+             return {};
+@@ -511,13 +529,58 @@ auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufD
+ 
+     if (ret)
+     {
+-        mir::log_debug("Failed to make a framebuffer of a client's dma-bufs: %s (%i)", mir::errno_to_cstr(-ret), -ret);
++        log_failure("Failed to make a framebuffer of a client's dma-bufs", -ret);
+         return {};
+     }
+     return fb_id;
  }
  }
  
@@ -335,7 +380,7 @@ Last-Update: 2026-12-02
  /*
   * Members in the order they must outlive each other: the framebuffer goes
   * first, then what it was made of.
-@@ -530,11 +575,13 @@ struct mga::DisplaySink::BufferBelow
+@@ -530,11 +593,13 @@ struct mga::DisplaySink::BufferBelow
      std::shared_ptr<void> converted;
      mir::Fd fence;
      std::shared_ptr<uint32_t> fb;
@@ -350,7 +395,7 @@ Last-Update: 2026-12-02
      bool consumed{false};
  };
  
-@@ -546,18 +593,37 @@ public:
+@@ -546,18 +611,37 @@ public:
      {
      }
  
@@ -391,7 +436,7 @@ Last-Update: 2026-12-02
      auto const passthrough = element.buffer
          ? dynamic_cast<ClientBufferPassthrough*>(element.buffer->native_buffer_base())
          : nullptr;
-@@ -568,12 +634,17 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -568,12 +652,17 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
      if (!source || source->planes.empty())
          return nullptr;
  
@@ -410,7 +455,7 @@ Last-Update: 2026-12-02
  
      std::shared_ptr<BufferBelow> shown;
      std::shared_ptr<FBHandle const> test_fb;
-@@ -585,56 +656,96 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -585,56 +674,118 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
          tested = tested_below;
      }
      // The buffer that is on screen, where it is: nothing to make
@@ -444,8 +489,28 @@ Last-Update: 2026-12-02
 +        }
 +    }
 +    auto const refuse =
-+        [&]() -> std::shared_ptr<BufferBelow>
++        [&](char const* why) -> std::shared_ptr<BufferBelow>
 +        {
++            /* For whoever reads the log of a device that shows a black
++             * rectangle; a refusal comes about once a second at most (see
++             * RefusedBelow), and these are the first of them.
++             */
++            if (refusals_logged < 10)
++            {
++                ++refusals_logged;
++                mir::log_warning(
++                    "A client buffer (%s %ux%u, for %dx%d+%d+%d%s%s) is not shown on the plane below: %s",
++                    mg::DRMFormat{source->format}.name(),
++                    source->width,
++                    source->height,
++                    placement->destination.size.width.as_int(),
++                    placement->destination.size.height.as_int(),
++                    placement->destination.top_left.x.as_int(),
++                    placement->destination.top_left.y.as_int(),
++                    placement->mirrored ? ", mirrored" : "",
++                    placement->rotation == 0 ? "" : ", turned",
++                    why);
++            }
 +            std::lock_guard lock{passthrough_mutex};
 +            refused_below = std::make_shared<RefusedBelow>(if_refused);
 +            return nullptr;
@@ -479,7 +544,7 @@ Last-Update: 2026-12-02
              break;
          case ProtectedBufferConverter::Outcome::failed:
 -            return nullptr;
-+            return refuse();
++            return refuse("the converter failed");
          }
      }
  
@@ -488,7 +553,9 @@ Last-Update: 2026-12-02
 -        return nullptr;
      if (std::find(formats.begin(), formats.end(), description->format) == formats.end())
 -        return nullptr;
-+        return refuse();
++        return refuse(was_converted
++            ? "the converter's format is not one of the plane's"
++            : "its format is not one of the plane's (and there is no converter for it)");
  
 +    /* A converted buffer is the picture for its place, whole; the client's
 +     * own buffer is cropped by the plane, and cannot be mirrored or turned.
@@ -501,12 +568,12 @@ Last-Update: 2026-12-02
 +        ? std::optional<Underlay>{underlay_filling(size, placement->destination)}
 +        : underlay_for(*placement);
 +    if (!on_plane)
-+        return refuse();
++        return refuse("a plane cannot mirror or turn it (and no converter did)");
  
      below->fb = fb_from_dmabufs(drm_fd(), *description);
      if (!below->fb)
 -        return nullptr;
-+        return refuse();
++        return refuse("the display device does not import it, or makes no framebuffer of it");
  
 -    below->placement = *placement;
 +    below->placement = *on_plane;
@@ -520,7 +587,7 @@ Last-Update: 2026-12-02
      below->format = description->format;
      below->size = size;
  
-@@ -646,7 +757,7 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
+@@ -646,32 +797,22 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
          tested && shown &&
          shown->format == below->format &&
          shown->size == below->size &&
@@ -528,22 +595,22 @@ Last-Update: 2026-12-02
 +        same_place(shown->placement, below->placement);
      if (!like_shown && !output->test_underlay(*test_fb, below->placement))
      {
-         if (!logged_below_failure)
-@@ -658,20 +769,24 @@ auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const&
-                 mg::DRMFormat{below->format}.name(),
-                 description->width,
-                 description->height,
+-        if (!logged_below_failure)
+-        {
+-            logged_below_failure = true;
+-            mir::log_warning(
+-                "The display does not take a client buffer (%s %ux%u at %dx%d+%d+%d) on the plane below; "
+-                "such buffers are not shown",
+-                mg::DRMFormat{below->format}.name(),
+-                description->width,
+-                description->height,
 -                element.position.size.width.as_int(),
 -                element.position.size.height.as_int(),
 -                element.position.top_left.x.as_int(),
 -                element.position.top_left.y.as_int());
-+                placement->destination.size.width.as_int(),
-+                placement->destination.size.height.as_int(),
-+                placement->destination.top_left.x.as_int(),
-+                placement->destination.top_left.y.as_int());
-         }
+-        }
 -        return nullptr;
-+        return refuse();
++        return refuse("the kernel does not take it on the planes (test commit)");
      }
      return below;
  }
@@ -561,7 +628,7 @@ Last-Update: 2026-12-02
      auto const shows_them_all = elements.empty() || below;
  
      std::lock_guard lock{passthrough_mutex};
-@@ -699,8 +814,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
+@@ -699,8 +840,17 @@ auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
      }
  
      /* The frame goes alone, then, its hole empty (black). The client still
@@ -580,6 +647,30 @@ Last-Update: 2026-12-02
      if (!below->consumed)
      {
          below->consumed = true;
+@@ -721,6 +871,23 @@ void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& be
+         tested_below = below != nullptr;
+     }
+ 
++    if (below && !previous)
++    {
++        mir::log_info(
++            "A client buffer (%s %dx%d) is on the plane below, at %ux%u+%d+%d",
++            mg::DRMFormat{below->format}.name(),
++            below->size.width.as_int(),
++            below->size.height.as_int(),
++            below->placement.crtc_w,
++            below->placement.crtc_h,
++            below->placement.crtc_x,
++            below->placement.crtc_y);
++    }
++    else if (previous && !below)
++    {
++        mir::log_info("No client buffer on the plane below any more");
++    }
++
+     // As GL composition does when it samples a buffer: the client may draw on
+     if (below && !below->consumed)
+     {
 --- a/src/platforms/atomic-kms/server/kms/display_sink.h
 +++ b/src/platforms/atomic-kms/server/kms/display_sink.h
 @@ -112,11 +112,14 @@ public:
@@ -612,10 +703,12 @@ Last-Update: 2026-12-02
      /* In post(): the flip of scheduled_fb with the buffer passed for it, if there is one and it works */
      auto flip_with_buffer_below() -> std::shared_ptr<BufferBelow>;
      void buffer_below_shown(std::shared_ptr<BufferBelow> const& below);
-@@ -166,6 +172,7 @@ private:
+@@ -165,7 +171,8 @@ private:
+     std::shared_ptr<BufferBelow> visible_below;   //< On the plane below now
      std::shared_ptr<FBHandle const> content_fb;   //< A copy of visible_fb, to test commits with
      bool tested_below{false};                     //< The buffer on screen passed a test: the like need none
-     bool logged_below_failure{false};
+-    bool logged_below_failure{false};
++    int refusals_logged{0};                       //< Only the thread that calls place_below() uses it
 +    std::shared_ptr<RefusedBelow> refused_below;  //< What did not work last; guarded by passthrough_mutex
  };
  
