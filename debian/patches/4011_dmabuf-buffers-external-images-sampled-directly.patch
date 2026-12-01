@@ -41,7 +41,7 @@ Last-Update: 2026-12-02
  #include <mir/graphics/program_factory.h>
  #include <mir/graphics/buffer.h>
  #include <mir/graphics/buffer_basic.h>
-@@ -963,7 +964,15 @@ GLuint get_tex_id()
+@@ -1009,7 +1010,15 @@ GLuint get_tex_id()
      return tex;
  }
  
@@ -58,7 +58,7 @@ Last-Update: 2026-12-02
  {
  public:
      DMABufTex(
-@@ -1039,6 +1048,21 @@ public:
+@@ -1085,6 +1094,21 @@ public:
          return tex;
      }
  
