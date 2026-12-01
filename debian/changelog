@@ -1,3 +1,29 @@
+mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro9) resolute; urgency=medium
+
+  * Protected video (a secure decoder's output, Widevine L1) with Mir on the
+    display hardware (graphics mode K). Nothing changes for buffers that are
+    not protected, nor, until pass-through is switched on
+    (MIR_CLIENT_BUFFER_PASSTHROUGH), for what goes to the display.
+  * debian/patches/4006: linux-dmabuf buffers of a secure dma-heap (the
+    exporter's name in /proc/self/fdinfo/<fd>: mtk_svp_region*,
+    mtk_prot_region*, mtk_wfd_region*, ...; more with
+    MIR_PROTECTED_DMABUF_EXPORTERS) get no EGL image and are never mapped:
+    sampled or read back they are black. They implement
+    ClientBufferPassthrough, which gains dmabuf_description().
+  * debian/patches/4007: the atomic-kms display implements
+    ClientBufferPassthroughSink: one such buffer goes on the plane below the
+    output's content (planes chosen by zpos), the content on the plane above
+    as premultiplied ARGB8888, both in one atomic commit, tried first with
+    DRM_MODE_ATOMIC_TEST_ONLY. When the kernel refuses, the frame is posted
+    alone and the buffer's place stays black. The framebuffer is made on the
+    KMS device alone (PRIME import, AddFB2); GBM and EGL never see the
+    buffer. A module named by MIR_PROTECTED_BUFFER_CONVERTER
+    (mir/graphics/protected_buffer_converter.h) may convert each buffer for
+    the plane first: the device's secure blitter.
+  * debian/patches/4008: the output surface of such a sink is ARGB8888.
+
+ -- lexia lim <limlexia@gmail.com>  Wed, 02 Dec 2026 06:55:00 +0900
+
 mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro8) resolute; urgency=medium
 
   * debian/patches/4005: external (YUV) images are no longer drawn into an

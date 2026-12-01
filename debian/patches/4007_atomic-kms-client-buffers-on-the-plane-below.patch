@@ -1,0 +1,3525 @@
+Description: atomic-kms: client buffers on the plane below the output's content
+ The atomic-kms sink offers ClientBufferPassthroughSink (patch 4001) when
+ pass-through is on (MIR_CLIENT_BUFFER_PASSTHROUGH) and the output has the
+ planes for it: pass_below() shows one client buffer (a protected linux-dmabuf
+ buffer, patch 4006) on the plane below the one the output's own content is
+ on, with the next post(), in the same atomic commit as that frame.
+ .
+  - The planes are chosen by their zpos property: an overlay plane below the
+    primary plane if there is one, else the content moves to the nearest
+    overlay plane above the primary plane (which must take ARGB8888 and blend
+    it premultiplied) and the primary plane takes the client's buffer. The
+    latter is mediatek_drm_v1's case: planes 0 and 1 on OVL0_2L.
+  - The framebuffer is made with drmPrimeFDToHandle and AddFB2 on the KMS
+    device alone: nothing of the GPU's (GBM, EGL) ever sees the buffer, and it
+    is never mapped. It goes away after the commit that takes it off the plane.
+  - Source and destination rectangles come from the place the shell gives
+    (the whole buffer, cut to the output).
+  - Before a new kind of buffer or place is shown the commit is tried with
+    DRM_MODE_ATOMIC_TEST_ONLY; when the kernel would not take it pass_below()
+    returns false and the frame is posted alone, as ever: the hole the shell
+    left for the buffer stays black. The same when the real commit fails.
+  - The next frame without a passed buffer puts the content back on the
+    primary plane and takes the other plane off, in its own commit.
+  - A module named by MIR_PROTECTED_BUFFER_CONVERTER may convert each buffer
+    first (protected_buffer_converter.h, a C interface): the device's secure
+    blitter, for display hardware that cannot read a decoder's format or
+    scale. Its fence goes to the plane's IN_FENCE_FD.
+ .
+ Until ClientBufferPassthroughSink is asked for, post() and every commit are
+ what they were.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- /dev/null
++++ b/include/platform/mir/graphics/protected_buffer_converter.h
+@@ -0,0 +1,132 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_GRAPHICS_PROTECTED_BUFFER_CONVERTER_H_
++#define MIR_GRAPHICS_PROTECTED_BUFFER_CONVERTER_H_
++
++/*
++ * Protected buffer converter: a module a KMS display loads to turn a
++ * protected client buffer (a secure video decoder's output) into one its
++ * plane can scan out, of the size it has on screen.
++ *
++ * Display hardware often cannot read a decoder's output format or scale it,
++ * and neither the CPU nor the GPU may touch protected memory; the device's
++ * own secure blitter can (on MediaTek, MDP in secure mode, which the vendor's
++ * hardware composer uses for the same purpose). The module is the device's
++ * part: it hands the buffer to that blitter and returns the result, which
++ * must itself be protected memory when the source is. It never maps either
++ * buffer, and neither does Mir.
++ *
++ * Mir loads the module named by the environment variable
++ * MIR_PROTECTED_BUFFER_CONVERTER (a path for dlopen), once, when the first
++ * protected buffer is to be shown, and calls
++ * mir_protected_buffer_converter_open(). Without the variable buffers are
++ * shown as they are, if the plane takes them.
++ *
++ * Plain C: the module does not link against Mir.
++ */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define MIR_PROTECTED_BUFFER_CONVERTER_ABI 1
++#define MIR_PROTECTED_BUFFER_MAX_PLANES 4
++
++/* The module's entry point */
++#define MIR_PROTECTED_BUFFER_CONVERTER_OPEN "mir_protected_buffer_converter_open"
++
++/* convert() results; a negative errno is a failure (the buffer is not shown: a black area) */
++#define MIR_PROTECTED_BUFFER_CONVERTED 0
++/* Nothing to do: the source can go on the plane as it is. `result` is not used. */
++#define MIR_PROTECTED_BUFFER_AS_IT_IS 1
++
++struct mir_protected_buffer
++{
++    uint32_t width;
++    uint32_t height;
++    /* DRM_FORMAT_* */
++    uint32_t format;
++    uint32_t num_planes;
++    /* DRM_FORMAT_MOD_*; DRM_FORMAT_MOD_INVALID when not known */
++    uint64_t modifier;
++    /* dma-bufs */
++    int32_t fds[MIR_PROTECTED_BUFFER_MAX_PLANES];
++    uint32_t offsets[MIR_PROTECTED_BUFFER_MAX_PLANES];
++    uint32_t strides[MIR_PROTECTED_BUFFER_MAX_PLANES];
++};
++
++struct mir_protected_buffer_request
++{
++    /* The client's buffer. The fds are Mir's, good for the duration of the call. */
++    struct mir_protected_buffer source;
++    /* The size the whole source has on screen, in pixels: the size to produce */
++    uint32_t width;
++    uint32_t height;
++    /* Clockwise rotation to apply, in degrees: 0, 90, 180 or 270. Always 0 for now. */
++    uint32_t rotation;
++    /* DRM formats the plane takes, as the kernel lists them */
++    uint32_t num_formats;
++    uint32_t const* formats;
++};
++
++struct mir_protected_buffer_result
++{
++    /* The converted buffer. The fds stay the module's; Mir uses them until release(). */
++    struct mir_protected_buffer buffer;
++    /* -1, or a sync file that signals when the buffer's content is complete.
++     * Mir takes it over (and closes it). */
++    int32_t fence_fd;
++    /* The module's name for this result, given back to release() */
++    uint64_t cookie;
++};
++
++struct mir_protected_buffer_converter
++{
++    /* Set by the module to the MIR_PROTECTED_BUFFER_CONVERTER_ABI it was built with */
++    uint32_t abi;
++    void* self;
++
++    /*
++     * Called on the thread that posts to the display, before each frame that
++     * shows a new buffer: it should return within a millisecond or two, the
++     * work itself going on until the fence signals.
++     */
++    int (*convert)(
++        void* self,
++        struct mir_protected_buffer_request const* request,
++        struct mir_protected_buffer_result* result);
++
++    /* A result of convert() is off the screen and Mir has let go of it */
++    void (*release)(void* self, uint64_t cookie);
++
++    /* May be null */
++    void (*destroy)(void* self);
++};
++
++/*
++ * What the module exports under the name MIR_PROTECTED_BUFFER_CONVERTER_OPEN:
++ * fills in `converter` and returns 0, or returns a negative errno.
++ */
++int mir_protected_buffer_converter_open(struct mir_protected_buffer_converter* converter);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MIR_GRAPHICS_PROTECTED_BUFFER_CONVERTER_H_ */
+--- a/src/platforms/atomic-kms/server/gbm_display_allocator.cpp
++++ b/src/platforms/atomic-kms/server/gbm_display_allocator.cpp
+@@ -32,11 +32,13 @@ mga::GBMDisplayAllocator::GBMDisplayAllocator(
+     mir::Fd drm_fd,
+     std::shared_ptr<struct gbm_device> gbm,
+     geom::Size size,
+-    std::shared_ptr<GbmQuirks> const& gbm_quirks) :
++    std::shared_ptr<GbmQuirks> const& gbm_quirks,
++    std::shared_ptr<std::atomic<uint32_t>> surface_format) :
+     fd{std::move(drm_fd)},
+     gbm{std::move(gbm)},
+     size{size},
+-    gbm_quirks{gbm_quirks}
++    gbm_quirks{gbm_quirks},
++    surface_format{std::move(surface_format)}
+ {
+ }
+ 
+@@ -239,5 +241,10 @@ private:
+ auto mga::GBMDisplayAllocator::make_surface(DRMFormat format, std::span<uint64_t> modifiers)
+     -> std::unique_ptr<GBMSurface>
+ {
+-    return std::make_unique<GBMSurfaceImpl>(fd, gbm.get(), size, format, modifiers, gbm_quirks);
++    auto surface = std::make_unique<GBMSurfaceImpl>(fd, gbm.get(), size, format, modifiers, gbm_quirks);
++    if (surface_format)
++    {
++        *surface_format = format;
++    }
++    return surface;
+ }
+--- a/src/platforms/atomic-kms/server/gbm_display_allocator.h
++++ b/src/platforms/atomic-kms/server/gbm_display_allocator.h
+@@ -17,6 +17,10 @@
+ #include <mir/graphics/platform.h>
+ #include <mir/fd.h>
+ 
++#include <atomic>
++#include <cstdint>
++#include <memory>
++
+ namespace mir::graphics::atomic
+ {
+ class GbmQuirks;
+@@ -27,7 +31,8 @@ public:
+         mir::Fd drm_fd,
+         std::shared_ptr<struct gbm_device> gbm,
+         geometry::Size size,
+-        std::shared_ptr<GbmQuirks> const& gbm_quirks);
++        std::shared_ptr<GbmQuirks> const& gbm_quirks,
++        std::shared_ptr<std::atomic<uint32_t>> surface_format = nullptr);
+ 
+     auto supported_formats() const -> std::vector<DRMFormat> override;
+ 
+@@ -39,5 +44,7 @@ private:
+     std::shared_ptr<struct gbm_device> const gbm;
+     geometry::Size const size;
+     std::shared_ptr<GbmQuirks> const gbm_quirks;
++    /* Where to note the DRM format of the surface made last (the output's content); may be null */
++    std::shared_ptr<std::atomic<uint32_t>> const surface_format;
+ };
+ }
+--- a/src/platforms/atomic-kms/server/kms/CMakeLists.txt
++++ b/src/platforms/atomic-kms/server/kms/CMakeLists.txt
+@@ -34,6 +34,10 @@ add_library(
+   egl_helper.cpp
+   quirks.cpp
+   quirks.h
++  underlay.cpp
++  underlay.h
++  protected_buffer_converter.cpp
++  protected_buffer_converter.h
+ )
+ 
+ target_link_libraries(
+--- a/src/platforms/atomic-kms/server/kms/atomic_kms_output.cpp
++++ b/src/platforms/atomic-kms/server/kms/atomic_kms_output.cpp
+@@ -27,6 +27,8 @@
+ #include <mir/log.h>
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
++#include <optional>
++#include <poll.h>
+ #include <span>
+ #include <string.h> // strcmp
+ 
+@@ -146,6 +148,33 @@ public:
+ private:
+     drmModeAtomicReqPtr const req;
+ };
++
++char const* const blend_mode_property = "pixel blend mode";
++
++/* The value of one of an enum property's names; nothing when it has no such name */
++auto enum_value(mir::Fd const& drm_fd, mgk::ObjectProperties const& properties, char const* prop_name, char const* enum_name)
++    -> std::optional<uint64_t>
++{
++    if (!properties.has_property(prop_name))
++    {
++        return std::nullopt;
++    }
++    mgk::DRMModePropertyUPtr const property{
++        drmModeGetProperty(drm_fd, properties.id_for(prop_name)),
++        &drmModeFreeProperty};
++    if (!property || !drm_property_type_is(property.get(), DRM_MODE_PROP_ENUM))
++    {
++        return std::nullopt;
++    }
++    for (int i = 0; i < property->count_enums; ++i)
++    {
++        if (strcmp(property->enums[i].name, enum_name) == 0)
++        {
++            return property->enums[i].value;
++        }
++    }
++    return std::nullopt;
++}
+ }
+ 
+ class mga::AtomicKMSOutput::PropertyBlob
+@@ -199,7 +228,10 @@ mga::AtomicKMSOutput::AtomicKMSOutput(
+           .mode = nullptr,
+           .crtc_props = nullptr,
+           .plane_props = nullptr,
+-          .connector_props = nullptr
++          .connector_props = nullptr,
++          .underlay = nullptr,
++          .underlay_looked_for_on_crtc = 0,
++          .underlay_shown = false
+       }},
+       saved_crtc(),
+       using_saved_crtc{true}
+@@ -247,6 +279,10 @@ void mga::AtomicKMSOutput::reset()
+             update.add_property(*conf->crtc_props, "MODE_ID", 0);
+             update.add_property(*conf->plane_props, "FB_ID", 0);
+             update.add_property(*conf->plane_props, "CRTC_ID", 0);
++            if (conf->underlay_shown)
++            {
++                add_underlay_off(update, *conf);
++            }
+ 
+             if (auto err = drmModeAtomicCommit(drm_fd(), update, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr))
+             {
+@@ -335,6 +371,10 @@ bool mga::AtomicKMSOutput::set_crtc(FBHandle const& fb)
+     /* Set a surface for the plane */
+     update.add_property(*conf->plane_props, "CRTC_ID", conf->current_crtc->crtc_id);
+     update.add_property(*conf->plane_props, "FB_ID", fb);
++    if (conf->underlay_shown)
++    {
++        add_underlay_off(update, *conf);
++    }
+ 
+     auto ret = drmModeAtomicCommit(drm_fd_, update, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+     if (ret)
+@@ -343,6 +383,7 @@ bool mga::AtomicKMSOutput::set_crtc(FBHandle const& fb)
+         conf->current_crtc = nullptr;
+         return false;
+     }
++    conf->underlay_shown = false;
+ 
+     // We might have performed a modeset; update our view of the hardware state accordingly!
+     conf->current_crtc = mgk::get_crtc(drm_fd_, conf->current_crtc->crtc_id);
+@@ -387,8 +428,16 @@ void mga::AtomicKMSOutput::clear_crtc()
+     update.add_property(*conf->crtc_props, "MODE_ID", 0);
+     update.add_property(*conf->plane_props, "FB_ID", 0);
+     update.add_property(*conf->plane_props, "CRTC_ID", 0);
++    if (conf->underlay_shown)
++    {
++        add_underlay_off(update, *conf);
++    }
+ 
+     auto result = drmModeAtomicCommit(drm_fd_, update, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
++    if (!result)
++    {
++        conf->underlay_shown = false;
++    }
+     if (result)
+     {
+         if (result == -EACCES || result == -EPERM)
+@@ -461,6 +510,10 @@ bool mga::AtomicKMSOutput::page_flip(FBHandle const& fb)
+     /* Set a surface for the plane */
+     update.add_property(*conf->plane_props, "CRTC_ID", conf->current_crtc->crtc_id);
+     update.add_property(*conf->plane_props, "FB_ID", fb);
++    if (conf->underlay_shown)
++    {
++        add_underlay_off(update, *conf);
++    }
+ 
+     auto ret = drmModeAtomicCommit(
+         drm_fd_,
+@@ -473,11 +526,274 @@ bool mga::AtomicKMSOutput::page_flip(FBHandle const& fb)
+         conf->current_crtc = nullptr;
+         return false;
+     }
++    conf->underlay_shown = false;
+ 
+     using_saved_crtc = false;
+     return true;
+ }
+ 
++void mga::AtomicKMSOutput::add_underlay_off(drmModeAtomicReqPtr update, Configuration const& conf)
++{
++    auto const add = [update](mgk::ObjectProperties const& properties, char const* prop_name, uint64_t value)
++        {
++            drmModeAtomicAddProperty(update, properties.parent_id(), properties.id_for(prop_name), value);
++        };
++
++    if (!conf.underlay)
++    {
++        return;
++    }
++    if (conf.underlay->above_is_primary)
++    {
++        /* The content stayed on the primary plane, which the caller has set up;
++         * the plane below it goes, and the primary plane blends as it did.
++         */
++        add(*conf.underlay->below_props, "FB_ID", 0);
++        add(*conf.underlay->below_props, "CRTC_ID", 0);
++        add(*conf.underlay->above_props, blend_mode_property, conf.underlay->blend_before);
++    }
++    else
++    {
++        /* The content is back on the primary plane, which the caller has set
++         * up; the plane above it, where it was, goes.
++         */
++        add(*conf.underlay->above_props, "FB_ID", 0);
++        add(*conf.underlay->above_props, "CRTC_ID", 0);
++    }
++}
++
++auto mga::AtomicKMSOutput::ensure_underlay(Configuration& conf) -> UnderlayPlanes*
++{
++    if (!conf.current_crtc || !conf.current_plane)
++    {
++        return nullptr;
++    }
++    auto const crtc_id = conf.current_crtc->crtc_id;
++    if (conf.underlay_shown || conf.underlay_looked_for_on_crtc == crtc_id)
++    {
++        /* While one is shown its planes stay as they are: they are still to be turned off */
++        return (conf.underlay && conf.underlay->crtc_id == crtc_id) ? conf.underlay.get() : nullptr;
++    }
++
++    conf.underlay_looked_for_on_crtc = crtc_id;
++    conf.underlay = nullptr;
++    try
++    {
++        mgk::DRMModeResources resources{drm_fd_};
++        std::optional<uint32_t> crtc_index;
++        uint32_t index{0};
++        for (auto const& crtc : resources.crtcs())
++        {
++            if (crtc->crtc_id == crtc_id)
++            {
++                crtc_index = index;
++                break;
++            }
++            ++index;
++        }
++        if (!crtc_index)
++        {
++            return nullptr;
++        }
++
++        mgk::PlaneResources plane_res{drm_fd_};
++        std::vector<PlaneDescription> planes;
++        for (auto const& plane : plane_res.planes())
++        {
++            if (!(plane->possible_crtcs & (1u << *crtc_index)))
++            {
++                continue;
++            }
++            mgk::ObjectProperties const props{drm_fd_, plane};
++            PlaneDescription description;
++            description.id = plane->plane_id;
++            description.type = props.has_property("type") ? props["type"] : DRM_PLANE_TYPE_OVERLAY;
++            if (props.has_property("zpos"))
++            {
++                description.zpos = props["zpos"];
++            }
++            description.formats.assign(plane->formats, plane->formats + plane->count_formats);
++            description.premultiplied_blend =
++                enum_value(drm_fd_, props, blend_mode_property, "Pre-multiplied").has_value();
++            planes.push_back(std::move(description));
++        }
++
++        auto const layout = choose_underlay_layout(planes, conf.current_plane->plane_id);
++        if (!layout)
++        {
++            mir::log_info(
++                "Output %s: no plane to show client buffers below its content (by zpos, ARGB8888 blended premultiplied)",
++                mgk::connector_name(conf.connector).c_str());
++            return nullptr;
++        }
++
++        auto found = std::make_unique<UnderlayPlanes>();
++        found->crtc_id = crtc_id;
++        found->below_props = std::make_unique<mgk::ObjectProperties>(drm_fd_, layout->below, DRM_MODE_OBJECT_PLANE);
++        found->above_props = std::make_unique<mgk::ObjectProperties>(drm_fd_, layout->above, DRM_MODE_OBJECT_PLANE);
++        found->above_is_primary = layout->above == conf.current_plane->plane_id;
++        for (auto const& plane : planes)
++        {
++            if (plane.id == layout->below)
++            {
++                found->formats = plane.formats;
++            }
++        }
++        found->blend_premultiplied =
++            enum_value(drm_fd_, *found->above_props, blend_mode_property, "Pre-multiplied").value();
++        found->blend_before = (*found->above_props)[blend_mode_property];
++
++        mir::log_info(
++            "Output %s: client buffers can be shown on plane %u, below its content on plane %u",
++            mgk::connector_name(conf.connector).c_str(),
++            layout->below,
++            layout->above);
++        conf.underlay = std::move(found);
++    }
++    catch (std::exception const& e)
++    {
++        mir::log_warning("Failed to look for a plane to show client buffers on: %s", e.what());
++        conf.underlay = nullptr;
++    }
++    return conf.underlay.get();
++}
++
++auto mga::AtomicKMSOutput::underlay_formats() -> std::vector<uint32_t>
++{
++    auto conf = configuration.lock();
++    if (!ensure_crtc(*conf))
++    {
++        return {};
++    }
++    auto const planes = ensure_underlay(*conf);
++    return planes ? planes->formats : std::vector<uint32_t>{};
++}
++
++bool mga::AtomicKMSOutput::commit_with_underlay(
++    Configuration& conf,
++    FBHandle const& fb,
++    Underlay const& underlay,
++    bool test_only)
++{
++    auto const planes = ensure_underlay(conf);
++    if (!planes)
++    {
++        return false;
++    }
++
++    auto const crtc_id = conf.current_crtc->crtc_id;
++    auto const crtc_width = conf.current_crtc->width;
++    auto const crtc_height = conf.current_crtc->height;
++
++    auto const fb_width = fb.size().width.as_uint32_t();
++    auto const fb_height = fb.size().height.as_uint32_t();
++
++    if ((crtc_width != fb_width) || (crtc_height != fb_height))
++    {
++        // As page_flip(): this needs a modeset
++        return false;
++    }
++
++    AtomicUpdate update;
++    update.add_property(*conf.crtc_props, "MODE_ID", conf.mode->handle());
++    update.add_property(*conf.connector_props, "CRTC_ID", crtc_id);
++
++    /* The output's own content, on the plane above: as page_flip() puts it
++     * on the primary plane, and blended over what is below it.
++     */
++    auto const& above = *planes->above_props;
++    update.add_property(above, "SRC_X", conf.fb_offset.dx.as_uint32_t() << 16);
++    update.add_property(above, "SRC_Y", conf.fb_offset.dy.as_uint32_t() << 16);
++    update.add_property(above, "SRC_W", fb_width << 16);
++    update.add_property(above, "SRC_H", fb_height << 16);
++    update.add_property(above, "CRTC_X", 0);
++    update.add_property(above, "CRTC_Y", 0);
++    update.add_property(above, "CRTC_W", crtc_width);
++    update.add_property(above, "CRTC_H", crtc_height);
++    update.add_property(above, "CRTC_ID", crtc_id);
++    update.add_property(above, "FB_ID", fb);
++    update.add_property(above, blend_mode_property, planes->blend_premultiplied);
++
++    /* The client's buffer, on the plane below */
++    auto const& below = *planes->below_props;
++    update.add_property(below, "SRC_X", underlay.src_x);
++    update.add_property(below, "SRC_Y", underlay.src_y);
++    update.add_property(below, "SRC_W", underlay.src_w);
++    update.add_property(below, "SRC_H", underlay.src_h);
++    // Signed: the kernel takes the 64 bit value as an int
++    update.add_property(below, "CRTC_X", static_cast<uint64_t>(static_cast<int64_t>(underlay.crtc_x)));
++    update.add_property(below, "CRTC_Y", static_cast<uint64_t>(static_cast<int64_t>(underlay.crtc_y)));
++    update.add_property(below, "CRTC_W", underlay.crtc_w);
++    update.add_property(below, "CRTC_H", underlay.crtc_h);
++    update.add_property(below, "CRTC_ID", crtc_id);
++    update.add_property(below, "FB_ID", underlay.fb_id);
++    if (!test_only && underlay.in_fence_fd >= 0)
++    {
++        if (below.has_property("IN_FENCE_FD"))
++        {
++            update.add_property(below, "IN_FENCE_FD", static_cast<uint64_t>(static_cast<int64_t>(underlay.in_fence_fd)));
++        }
++        else
++        {
++            /* Nothing in the kernel waits for it: wait here, for no longer
++             * than a few frames (late content is better than a stuck screen)
++             */
++            pollfd fence{underlay.in_fence_fd, POLLIN, 0};
++            if (poll(&fence, 1, 100) == 0)
++            {
++                mir::log_warning("A buffer for the plane below was not complete after 100ms; shown as it is");
++            }
++        }
++    }
++
++    auto const ret = drmModeAtomicCommit(
++        drm_fd_,
++        update,
++        test_only ? DRM_MODE_ATOMIC_TEST_ONLY : 0,
++        nullptr);
++    if (ret)
++    {
++        if (!test_only)
++        {
++            /* Nothing changed on screen, and the caller falls back to
++             * page_flip(), which wants the CRTC it had.
++             */
++            mir::log_warning(
++                "Failed to flip with a client buffer on the plane below: %s (%i)",
++                mir::errno_to_cstr(-ret),
++                -ret);
++        }
++        return false;
++    }
++
++    if (!test_only)
++    {
++        conf.underlay_shown = true;
++        using_saved_crtc = false;
++    }
++    return true;
++}
++
++bool mga::AtomicKMSOutput::test_underlay(FBHandle const& fb, Underlay const& underlay)
++{
++    auto conf = configuration.lock();
++    if (!ensure_crtc(*conf))
++    {
++        return false;
++    }
++    return commit_with_underlay(*conf, fb, underlay, true);
++}
++
++bool mga::AtomicKMSOutput::page_flip_with_underlay(FBHandle const& fb, Underlay const& underlay)
++{
++    auto conf = configuration.lock();
++    if (!ensure_crtc(*conf))
++    {
++        return false;
++    }
++    return commit_with_underlay(*conf, fb, underlay, false);
++}
++
+ void mga::AtomicKMSOutput::set_cursor_image(gbm_bo* buffer)
+ {
+     if (auto conf = configuration.lock(); conf->current_crtc)
+@@ -636,8 +952,15 @@ void mga::AtomicKMSOutput::refresh_hardware_state()
+         update.add_property(*conf->crtc_props, "MODE_ID", 0);
+         update.add_property(*conf->plane_props, "FB_ID", 0);
+         update.add_property(*conf->plane_props, "CRTC_ID", 0);
++        if (conf->underlay_shown)
++        {
++            add_underlay_off(update, *conf);
++        }
+ 
+-        drmModeAtomicCommit(drm_fd(), update, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
++        if (!drmModeAtomicCommit(drm_fd(), update, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr))
++        {
++            conf->underlay_shown = false;
++        }
+ 
+         conf->connector_props = nullptr;
+         conf->crtc_props = nullptr;
+--- a/src/platforms/atomic-kms/server/kms/atomic_kms_output.h
++++ b/src/platforms/atomic-kms/server/kms/atomic_kms_output.h
+@@ -54,6 +54,10 @@ public:
+     void clear_crtc() override;
+     bool page_flip(FBHandle const& fb) override;
+ 
++    auto underlay_formats() -> std::vector<uint32_t> override;
++    bool test_underlay(FBHandle const& fb, Underlay const& underlay) override;
++    bool page_flip_with_underlay(FBHandle const& fb, Underlay const& underlay) override;
++
+     void set_cursor_image(gbm_bo* buffer) override;
+     void move_cursor(geometry::Point destination) override;
+     bool clear_cursor() override;
+@@ -70,6 +74,20 @@ public:
+ private:
+     class PropertyBlob;
+ 
++    /* The planes for showing a framebuffer below this output's content (see UnderlayLayout) */
++    struct UnderlayPlanes
++    {
++        uint32_t crtc_id;
++        std::unique_ptr<kms::ObjectProperties> below_props;
++        std::unique_ptr<kms::ObjectProperties> above_props;
++        /* The content stays on the primary plane; else it moves to the plane above it */
++        bool above_is_primary;
++        std::vector<uint32_t> formats;
++        /* "pixel blend mode" of the plane above: the value for premultiplied, and the one it had */
++        uint64_t blend_premultiplied;
++        uint64_t blend_before;
++    };
++
+     struct Configuration
+     {
+         kms::DRMModeConnectorUPtr connector;
+@@ -81,9 +99,18 @@ private:
+         std::unique_ptr<kms::ObjectProperties> crtc_props;
+         std::unique_ptr<kms::ObjectProperties> plane_props;
+         std::unique_ptr<kms::ObjectProperties> connector_props;
++        /* Looked for only when asked for an underlay, once per CRTC */
++        std::unique_ptr<UnderlayPlanes> underlay;
++        uint32_t underlay_looked_for_on_crtc;
++        /* The last flip was a page_flip_with_underlay() */
++        bool underlay_shown;
+     };
+ 
+     bool ensure_crtc(Configuration& to_update);
++    auto ensure_underlay(Configuration& to_update) -> UnderlayPlanes*;
++    /* What turns the underlay's planes back, for a commit that shows the content alone */
++    static void add_underlay_off(drmModeAtomicReqPtr update, Configuration const& conf);
++    bool commit_with_underlay(Configuration& conf, FBHandle const& fb, Underlay const& underlay, bool test_only);
+     void restore_saved_crtc();
+ 
+     mir::Fd const drm_fd_;
+--- a/src/platforms/atomic-kms/server/kms/display_buffer.cpp
++++ b/src/platforms/atomic-kms/server/kms/display_buffer.cpp
+@@ -26,6 +26,10 @@
+ #include <mir/graphics/platform.h>
+ #include <mir/log.h>
+ #include <mir/graphics/dmabuf_buffer.h>
++#include <mir/graphics/buffer.h>
++#include <mir/graphics/client_buffer_passthrough.h>
++#include "protected_buffer_converter.h"
++#include "underlay.h"
+ 
+ #include <algorithm>
+ #include <boost/throw_exception.hpp>
+@@ -65,7 +69,8 @@ mga::DisplaySink::DisplaySink(
+       area(area),
+       transform{transformation},
+       needs_set_crtc{false},
+-      gbm_quirks{gbm_quirks}
++      gbm_quirks{gbm_quirks},
++      content_format{std::make_shared<std::atomic<uint32_t>>(0)}
+ {
+     listener->report_successful_setup_of_native_resources();
+ 
+@@ -169,11 +174,18 @@ void mga::DisplaySink::post()
+     scheduled_fb = std::move(next_swap);
+     next_swap = nullptr;
+ 
++    /*
++     * A client buffer passed for the plane below goes with this frame, in one
++     * commit; if that does not work, the frame goes alone, as ever. (Nothing
++     * to do here, and no lock taken, until pass-through was asked for.)
++     */
++    auto const below = passthrough_offered ? flip_with_buffer_below() : nullptr;
++
+     /*
+      * Try to schedule a page flip as first preference to avoid tearing.
+      * We wait synchronously for this to complete.
+      */
+-    if (!needs_set_crtc && !output->page_flip(*scheduled_fb))
++    if (!below && !needs_set_crtc && !output->page_flip(*scheduled_fb))
+         needs_set_crtc = true;
+ 
+     /*
+@@ -191,6 +203,9 @@ void mga::DisplaySink::post()
+     visible_fb = std::move(scheduled_fb);
+     scheduled_fb = nullptr;
+ 
++    if (passthrough_offered)
++        buffer_below_shown(below);
++
+     using namespace std::chrono_literals;  // For operator""ms()
+ 
+     // Predicted worst case render time for the next frame...
+@@ -391,6 +406,333 @@ auto mga::DmaBufDisplayAllocator::framebuffer_for(std::shared_ptr<DMABufBuffer>
+     return std::make_unique<AtomicKmsFbHandle>(fb_id, buffer->size());
+ }
+ 
++namespace
++{
++auto const drm_format_mod_invalid = DRM_FORMAT_MOD_INVALID;
++
++/*
++ * A KMS framebuffer of dma-bufs, without anything else importing them: a
++ * protected buffer is not for GBM (the GPU's driver would try to map it).
++ * The framebuffer keeps the memory; the GEM handles are closed again.
++ */
++auto fb_from_dmabufs(mir::Fd const& drm_fd, mg::ClientBufferPassthrough::DmabufDescription const& buffer)
++    -> std::shared_ptr<uint32_t>
++{
++    if (buffer.planes.empty() || buffer.planes.size() > MAX_PLANES)
++    {
++        return {};
++    }
++
++    uint32_t handles[MAX_PLANES] = {0};
++    uint32_t pitches[MAX_PLANES] = {0};
++    uint32_t offsets[MAX_PLANES] = {0};
++    uint64_t modifiers[MAX_PLANES] = {0};
++
++    auto const close_handles =
++        [&]()
++        {
++            for (auto i = 0zu; i < MAX_PLANES; ++i)
++            {
++                // The same dma-buf for several planes is the same handle: closed once
++                if (handles[i] && std::find(handles, handles + i, handles[i]) == handles + i)
++                {
++                    drm_gem_close arg{handles[i], 0};
++                    drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &arg);
++                }
++            }
++        };
++
++    for (auto i = 0zu; i < buffer.planes.size(); ++i)
++    {
++        if (auto const err = drmPrimeFDToHandle(drm_fd, buffer.planes[i].fd, &handles[i]))
++        {
++            mir::log_debug("Failed to import a dma-buf for a framebuffer: %s (%i)", mir::errno_to_cstr(-err), -err);
++            handles[i] = 0;
++            close_handles();
++            return {};
++        }
++        pitches[i] = buffer.planes[i].stride;
++        offsets[i] = buffer.planes[i].offset;
++        modifiers[i] = buffer.modifier;
++    }
++
++    auto fb_id = std::shared_ptr<uint32_t>{
++        new uint32_t{0},
++        [drm_fd](uint32_t* fb_id)
++        {
++            if (*fb_id)
++                drmModeRmFB(drm_fd, *fb_id);
++
++            delete fb_id;
++        }};
++
++    /* A buffer with no modifier named, or a linear one for a driver without
++     * framebuffer modifiers, is a plain framebuffer.
++     */
++    uint64_t has_modifiers{0};
++    if (drmGetCap(drm_fd, DRM_CAP_ADDFB2_MODIFIERS, &has_modifiers))
++    {
++        has_modifiers = 0;
++    }
++
++    int ret;
++    if (buffer.modifier != drm_format_mod_invalid && has_modifiers)
++    {
++        ret = drmModeAddFB2WithModifiers(
++            drm_fd,
++            buffer.width,
++            buffer.height,
++            buffer.format,
++            handles,
++            pitches,
++            offsets,
++            modifiers,
++            fb_id.get(),
++            DRM_MODE_FB_MODIFIERS);
++    }
++    else if (buffer.modifier == drm_format_mod_invalid || buffer.modifier == DRM_FORMAT_MOD_LINEAR)
++    {
++        ret = drmModeAddFB2(
++            drm_fd,
++            buffer.width,
++            buffer.height,
++            buffer.format,
++            handles,
++            pitches,
++            offsets,
++            fb_id.get(),
++            0);
++    }
++    else
++    {
++        ret = -EINVAL;
++    }
++    close_handles();
++
++    if (ret)
++    {
++        mir::log_debug("Failed to make a framebuffer of a client's dma-bufs: %s (%i)", mir::errno_to_cstr(-ret), -ret);
++        return {};
++    }
++    return fb_id;
++}
++}
++
++/*
++ * Members in the order they must outlive each other: the framebuffer goes
++ * first, then what it was made of.
++ */
++struct mga::DisplaySink::BufferBelow
++{
++    /* The client's buffer: it is, or was converted into, what is on the plane */
++    std::shared_ptr<Buffer> client_buffer;
++    /* The converter's result, given back to it when this goes */
++    std::shared_ptr<void> converted;
++    mir::Fd fence;
++    std::shared_ptr<uint32_t> fb;
++    geometry::Rectangle position;
++    Underlay placement;
++    /* What the kernel was asked about in the test: format, size */
++    uint32_t format;
++    geometry::Size size;
++    bool consumed{false};
++};
++
++class mga::DisplaySink::PassthroughAllocator : public graphics::ClientBufferPassthroughSink
++{
++public:
++    explicit PassthroughAllocator(DisplaySink& sink)
++        : sink{sink}
++    {
++    }
++
++    auto pass_below(std::vector<Element> const& elements) -> bool override
++    {
++        return sink.pass_below(elements);
++    }
++
++private:
++    DisplaySink& sink;
++};
++
++auto mga::DisplaySink::prepare_below(ClientBufferPassthroughSink::Element const& element)
++    -> std::shared_ptr<BufferBelow>
++{
++    auto const passthrough = element.buffer
++        ? dynamic_cast<ClientBufferPassthrough*>(element.buffer->native_buffer_base())
++        : nullptr;
++    if (!passthrough || !passthrough->can_pass_through())
++        return nullptr;
++    // dma-bufs only: a gralloc handle is nothing KMS knows
++    auto const source = passthrough->dmabuf_description();
++    if (!source || source->planes.empty())
++        return nullptr;
++
++    // A plane shows the buffer upright: no rotated or mirrored output (yet)
++    if (transform != glm::mat2{1})
++        return nullptr;
++    // The content is blended over the plane below: it must be (premultiplied) ARGB
++    if (content_format->load() != DRM_FORMAT_ARGB8888)
++        return nullptr;
++
++    std::shared_ptr<BufferBelow> shown;
++    std::shared_ptr<FBHandle const> test_fb;
++    bool tested;
++    {
++        std::lock_guard lock{passthrough_mutex};
++        shown = visible_below;
++        test_fb = content_fb;
++        tested = tested_below;
++    }
++    // The buffer that is on screen, where it is: nothing to make
++    if (shown && shown->client_buffer == element.buffer && shown->position == element.position)
++        return shown;
++    // Tests need a frame of the content to commit with: from the second frame on
++    if (!test_fb)
++        return nullptr;
++
++    auto const formats = output->underlay_formats();
++    if (formats.empty())
++        return nullptr;
++
++    auto below = std::make_shared<BufferBelow>();
++    below->client_buffer = element.buffer;
++    below->position = element.position;
++
++    auto const* description = source;
++    ProtectedBufferConverter::Converted converted;
++    if (auto const converter = ProtectedBufferConverter::instance())
++    {
++        switch (converter->convert(*source, element.position.size, formats, converted))
++        {
++        case ProtectedBufferConverter::Outcome::converted:
++            below->converted = converted.hold;
++            below->fence = converted.fence;
++            description = &converted.description;
++            break;
++        case ProtectedBufferConverter::Outcome::as_it_is:
++            break;
++        case ProtectedBufferConverter::Outcome::failed:
++            return nullptr;
++        }
++    }
++
++    // A plane's first row is the top one
++    if (description->y_inverted)
++        return nullptr;
++    if (std::find(formats.begin(), formats.end(), description->format) == formats.end())
++        return nullptr;
++
++    geom::Size const size{static_cast<int>(description->width), static_cast<int>(description->height)};
++    auto const placement = underlay_geometry(size, element.position, output->size());
++    if (!placement)
++        return nullptr;
++
++    below->fb = fb_from_dmabufs(drm_fd(), *description);
++    if (!below->fb)
++        return nullptr;
++
++    below->placement = *placement;
++    below->placement.fb_id = *below->fb;
++    below->placement.in_fence_fd = below->fence;
++    below->format = description->format;
++    below->size = size;
++
++    /* The kernel says whether this goes on the planes (a driver may not
++     * scale, or not take the format on this plane after all): asked without
++     * showing anything, and once for buffers that differ only in content.
++     */
++    auto const like_shown =
++        tested && shown &&
++        shown->format == below->format &&
++        shown->size == below->size &&
++        shown->position == below->position;
++    if (!like_shown && !output->test_underlay(*test_fb, below->placement))
++    {
++        if (!logged_below_failure)
++        {
++            logged_below_failure = true;
++            mir::log_warning(
++                "The display does not take a client buffer (%s %ux%u at %dx%d+%d+%d) on the plane below; "
++                "such buffers are not shown",
++                mg::DRMFormat{below->format}.name(),
++                description->width,
++                description->height,
++                element.position.size.width.as_int(),
++                element.position.size.height.as_int(),
++                element.position.top_left.x.as_int(),
++                element.position.top_left.y.as_int());
++        }
++        return nullptr;
++    }
++    return below;
++}
++
++auto mga::DisplaySink::pass_below(std::vector<ClientBufferPassthroughSink::Element> const& elements) -> bool
++{
++    // One plane below: one buffer
++    auto below = elements.size() == 1 ? prepare_below(elements[0]) : nullptr;
++    auto const shows_them_all = elements.empty() || below;
++
++    std::lock_guard lock{passthrough_mutex};
++    next_below = std::move(below);
++    return shows_them_all;
++}
++
++auto mga::DisplaySink::flip_with_buffer_below() -> std::shared_ptr<BufferBelow>
++{
++    std::shared_ptr<BufferBelow> below;
++    {
++        std::lock_guard lock{passthrough_mutex};
++        below = std::move(next_below);
++        next_below = nullptr;
++    }
++    if (!below)
++        return nullptr;
++
++    if (!needs_set_crtc && output->page_flip_with_underlay(*scheduled_fb, below->placement))
++    {
++        // Waited for by now; the buffer may be shown again as it is
++        below->fence = mir::Fd{};
++        below->placement.in_fence_fd = -1;
++        return below;
++    }
++
++    /* The frame goes alone, then, its hole empty (black). The client still
++     * has to hear that its frame was dealt with.
++     */
++    if (!below->consumed)
++    {
++        below->consumed = true;
++        if (auto const passthrough = dynamic_cast<ClientBufferPassthrough*>(below->client_buffer->native_buffer_base()))
++            passthrough->consumed();
++    }
++    return nullptr;
++}
++
++void mga::DisplaySink::buffer_below_shown(std::shared_ptr<BufferBelow> const& below)
++{
++    std::shared_ptr<BufferBelow> previous;
++    {
++        std::lock_guard lock{passthrough_mutex};
++        previous = std::move(visible_below);
++        visible_below = below;
++        content_fb = visible_fb;
++        tested_below = below != nullptr;
++    }
++
++    // As GL composition does when it samples a buffer: the client may draw on
++    if (below && !below->consumed)
++    {
++        below->consumed = true;
++        if (auto const passthrough = dynamic_cast<ClientBufferPassthrough*>(below->client_buffer->native_buffer_base()))
++            passthrough->consumed();
++    }
++    /* `previous` goes here, if this was the last use of it: its framebuffer is
++     * off the plane, and the client's buffer (or the converter's) is free.
++     */
++}
++
+ auto mga::DisplaySink::maybe_create_allocator(DisplayAllocator::Tag const& type_tag)
+     -> DisplayAllocator*
+ {
+@@ -406,7 +748,7 @@ auto mga::DisplaySink::maybe_create_allocator(DisplayAllocator::Tag const& type_
+     {
+         if (!gbm_allocator)
+         {
+-            gbm_allocator = std::make_unique<GBMDisplayAllocator>(drm_fd(), gbm, output->size(), gbm_quirks);
++            gbm_allocator = std::make_unique<GBMDisplayAllocator>(drm_fd(), gbm, output->size(), gbm_quirks, content_format);
+         }
+         return gbm_allocator.get();
+     }
+@@ -418,5 +760,20 @@ auto mga::DisplaySink::maybe_create_allocator(DisplayAllocator::Tag const& type_
+         }
+         return bypass_allocator.get();
+     }
++    if (dynamic_cast<ClientBufferPassthroughSink::Tag const*>(&type_tag))
++    {
++        /* Only where pass-through is switched on, and the output has a plane
++         * below (or above, to move to) the one its content is on.
++         */
++        std::lock_guard lock{passthrough_mutex};
++        if (!passthrough_allocator &&
++            client_buffer_passthrough_enabled() &&
++            !output->underlay_formats().empty())
++        {
++            passthrough_allocator = std::make_shared<PassthroughAllocator>(*this);
++            passthrough_offered = true;
++        }
++        return passthrough_allocator.get();
++    }
+     return nullptr;
+ }
+--- a/src/platforms/atomic-kms/server/kms/display_sink.h
++++ b/src/platforms/atomic-kms/server/kms/display_sink.h
+@@ -24,12 +24,14 @@
+ #include <mir/graphics/platform.h>
+ #include "platform_common.h"
+ #include <mir/graphics/kms_framebuffer.h>
++#include <mir/graphics/client_buffer_passthrough.h>
+ 
+ #include <boost/iostreams/detail/buffer.hpp>
+ #include <future>
+ #include <vector>
+ #include <memory>
+ #include <atomic>
++#include <mutex>
+ 
+ namespace mir
+ {
+@@ -109,12 +111,27 @@ public:
+ 
+     auto gbm_device() const -> std::shared_ptr<struct gbm_device>;
+ 
++    /**
++     * ClientBufferPassthroughSink::pass_below() of this sink: with the next
++     * post(), one client buffer on the plane below the one this sink's own
++     * content is on, in the same atomic commit.
++     */
++    auto pass_below(std::vector<ClientBufferPassthroughSink::Element> const& elements) -> bool;
++
+ protected:
+     auto maybe_create_allocator(DisplayAllocator::Tag const& type_tag) -> DisplayAllocator* override;
+ 
+ private:
+     void set_crtc(FBHandle const&);
+ 
++    class PassthroughAllocator;
++    /* A client buffer as a framebuffer for the plane below */
++    struct BufferBelow;
++    auto prepare_below(ClientBufferPassthroughSink::Element const& element) -> std::shared_ptr<BufferBelow>;
++    /* In post(): the flip of scheduled_fb with the buffer passed for it, if there is one and it works */
++    auto flip_with_buffer_below() -> std::shared_ptr<BufferBelow>;
++    void buffer_below_shown(std::shared_ptr<BufferBelow> const& below);
++
+     std::shared_ptr<struct gbm_device> const gbm;
+     std::shared_ptr<DisplayReport> const listener;
+ 
+@@ -136,6 +153,19 @@ private:
+     std::atomic<bool> needs_set_crtc;
+     std::chrono::milliseconds recommend_sleep{0};
+     std::shared_ptr<GbmQuirks> const gbm_quirks;
++
++    // Client buffers passed through to the plane below (protected video)
++    /* The DRM format of the GL output surface, 0 until one is made: it must have alpha to be blended */
++    std::shared_ptr<std::atomic<uint32_t>> const content_format;
++    /* Set once ClientBufferPassthroughSink was given out; until then post() is as it ever was */
++    std::atomic<bool> passthrough_offered{false};
++    std::mutex passthrough_mutex;
++    std::shared_ptr<PassthroughAllocator> passthrough_allocator;
++    std::shared_ptr<BufferBelow> next_below;      //< For the next post()
++    std::shared_ptr<BufferBelow> visible_below;   //< On the plane below now
++    std::shared_ptr<FBHandle const> content_fb;   //< A copy of visible_fb, to test commits with
++    bool tested_below{false};                     //< The buffer on screen passed a test: the like need none
++    bool logged_below_failure{false};
+ };
+ 
+ }
+--- a/src/platforms/atomic-kms/server/kms/kms_output.h
++++ b/src/platforms/atomic-kms/server/kms/kms_output.h
+@@ -26,7 +26,10 @@
+ #include <mir_toolkit/common.h>
+ #include <mir/graphics/kms/drm_mode_resources.h>
+ 
++#include "underlay.h"
++
+ #include <gbm.h>
++#include <vector>
+ 
+ namespace mir
+ {
+@@ -72,6 +75,28 @@ public:
+ 
+     virtual bool page_flip(FBHandle const& fb) = 0;
+ 
++    /**
++     * The DRM formats of the plane that can show a framebuffer below this
++     * output's own content (see Underlay); none when there is no such plane.
++     */
++    virtual auto underlay_formats() -> std::vector<uint32_t> = 0;
++
++    /**
++     * Whether page_flip_with_underlay() of these would be accepted
++     * (DRM_MODE_ATOMIC_TEST_ONLY): nothing on screen changes.
++     */
++    virtual bool test_underlay(FBHandle const& fb, Underlay const& underlay) = 0;
++
++    /**
++     * page_flip() with a framebuffer below this output's own content, both in
++     * one commit: \p fb, which must be ARGB8888, is blended over it
++     * premultiplied. The next page_flip() or set_crtc() shows \p fb alone
++     * again.
++     *
++     * \returns false, with what is on screen unchanged, if the commit fails
++     */
++    virtual bool page_flip_with_underlay(FBHandle const& fb, Underlay const& underlay) = 0;
++
+     virtual void set_cursor_image(gbm_bo* buffer) = 0;
+     virtual void move_cursor(geometry::Point destination) = 0;
+     virtual bool clear_cursor() = 0;
+--- /dev/null
++++ b/src/platforms/atomic-kms/server/kms/protected_buffer_converter.cpp
+@@ -0,0 +1,201 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "protected_buffer_converter.h"
++
++#include <mir/log.h>
++
++#include <cstdlib>
++#include <cstring>
++#include <dlfcn.h>
++#include <mutex>
++
++namespace mg = mir::graphics;
++namespace mga = mir::graphics::atomic;
++namespace geom = mir::geometry;
++
++namespace
++{
++auto load_converter() -> std::shared_ptr<mga::ProtectedBufferConverter>
++{
++    auto const path = getenv("MIR_PROTECTED_BUFFER_CONVERTER");
++    if (!path || !*path)
++    {
++        return nullptr;
++    }
++
++    // Stays loaded: its code runs for as long as its buffers are on screen
++    auto const library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    if (!library)
++    {
++        mir::log_warning("Protected buffer converter %s: %s", path, dlerror());
++        return nullptr;
++    }
++
++    auto const open = reinterpret_cast<int (*)(mir_protected_buffer_converter*)>(
++        dlsym(library, MIR_PROTECTED_BUFFER_CONVERTER_OPEN));
++    if (!open)
++    {
++        mir::log_warning("Protected buffer converter %s: no %s", path, MIR_PROTECTED_BUFFER_CONVERTER_OPEN);
++        return nullptr;
++    }
++
++    mir_protected_buffer_converter module{};
++    if (auto const error = open(&module))
++    {
++        mir::log_warning("Protected buffer converter %s: failed to open (%s)", path, strerror(-error));
++        return nullptr;
++    }
++    if (module.abi != MIR_PROTECTED_BUFFER_CONVERTER_ABI || !module.convert || !module.release)
++    {
++        mir::log_warning(
++            "Protected buffer converter %s: ABI %u, this Mir has %u",
++            path,
++            module.abi,
++            MIR_PROTECTED_BUFFER_CONVERTER_ABI);
++        if (module.destroy)
++        {
++            module.destroy(module.self);
++        }
++        return nullptr;
++    }
++
++    mir::log_info("Protected buffer converter: %s", path);
++    return std::make_shared<mga::ProtectedBufferConverter>(module);
++}
++
++auto valid(mir_protected_buffer const& buffer) -> bool
++{
++    if (buffer.width == 0 || buffer.height == 0 ||
++        buffer.num_planes == 0 || buffer.num_planes > MIR_PROTECTED_BUFFER_MAX_PLANES)
++    {
++        return false;
++    }
++    for (auto i = 0u; i < buffer.num_planes; ++i)
++    {
++        if (buffer.fds[i] < 0)
++        {
++            return false;
++        }
++    }
++    return true;
++}
++}
++
++auto mga::ProtectedBufferConverter::instance() -> std::shared_ptr<ProtectedBufferConverter>
++{
++    static std::once_flag once;
++    static std::shared_ptr<ProtectedBufferConverter> converter;
++    std::call_once(once, []() { converter = load_converter(); });
++    return converter;
++}
++
++mga::ProtectedBufferConverter::ProtectedBufferConverter(mir_protected_buffer_converter const& module)
++    : module{module}
++{
++}
++
++mga::ProtectedBufferConverter::~ProtectedBufferConverter()
++{
++    if (module.destroy)
++    {
++        module.destroy(module.self);
++    }
++}
++
++auto mga::ProtectedBufferConverter::convert(
++    ClientBufferPassthrough::DmabufDescription const& source,
++    geom::Size size,
++    std::vector<uint32_t> const& formats,
++    Converted& result) -> Outcome
++{
++    if (source.planes.empty() || source.planes.size() > MIR_PROTECTED_BUFFER_MAX_PLANES)
++    {
++        return Outcome::failed;
++    }
++
++    mir_protected_buffer_request request{};
++    request.source.width = source.width;
++    request.source.height = source.height;
++    request.source.format = source.format;
++    request.source.modifier = source.modifier;
++    request.source.num_planes = static_cast<uint32_t>(source.planes.size());
++    for (auto i = 0u; i < MIR_PROTECTED_BUFFER_MAX_PLANES; ++i)
++    {
++        request.source.fds[i] = -1;
++    }
++    for (auto i = 0u; i < source.planes.size(); ++i)
++    {
++        request.source.fds[i] = source.planes[i].fd;
++        request.source.offsets[i] = source.planes[i].offset;
++        request.source.strides[i] = source.planes[i].stride;
++    }
++    request.width = size.width.as_uint32_t();
++    request.height = size.height.as_uint32_t();
++    request.rotation = 0;
++    request.num_formats = static_cast<uint32_t>(formats.size());
++    request.formats = formats.data();
++
++    mir_protected_buffer_result converted{};
++    converted.fence_fd = -1;
++    auto const outcome = module.convert(module.self, &request, &converted);
++    if (outcome == MIR_PROTECTED_BUFFER_AS_IT_IS)
++    {
++        return Outcome::as_it_is;
++    }
++    if (outcome != MIR_PROTECTED_BUFFER_CONVERTED)
++    {
++        static bool logged{false};
++        if (!logged)
++        {
++            logged = true;
++            mir::log_warning("The protected buffer converter failed (%d); the buffer is not shown", outcome);
++        }
++        return Outcome::failed;
++    }
++
++    // From here on the result is the module's to get back
++    result.hold = std::shared_ptr<void>{
++        nullptr,
++        [self = shared_from_this(), cookie = converted.cookie](void*)
++        {
++            self->module.release(self->module.self, cookie);
++        }};
++    if (converted.fence_fd >= 0)
++    {
++        result.fence = mir::Fd{converted.fence_fd};
++    }
++    if (!valid(converted.buffer))
++    {
++        mir::log_warning("The protected buffer converter returned no usable buffer");
++        result = Converted{};
++        return Outcome::failed;
++    }
++
++    auto& description = result.description;
++    description.width = converted.buffer.width;
++    description.height = converted.buffer.height;
++    description.format = converted.buffer.format;
++    description.modifier = converted.buffer.modifier;
++    description.y_inverted = false;
++    description.planes.clear();
++    for (auto i = 0u; i < converted.buffer.num_planes; ++i)
++    {
++        description.planes.push_back(
++            {converted.buffer.fds[i], converted.buffer.offsets[i], converted.buffer.strides[i]});
++    }
++    return Outcome::converted;
++}
+--- /dev/null
++++ b/src/platforms/atomic-kms/server/kms/protected_buffer_converter.h
+@@ -0,0 +1,84 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_GRAPHICS_GBM_ATOMIC_KMS_PROTECTED_BUFFER_CONVERTER_H_
++#define MIR_GRAPHICS_GBM_ATOMIC_KMS_PROTECTED_BUFFER_CONVERTER_H_
++
++#include <mir/graphics/client_buffer_passthrough.h>
++#include <mir/graphics/protected_buffer_converter.h>
++#include <mir/geometry/size.h>
++#include <mir/fd.h>
++
++#include <memory>
++#include <vector>
++
++namespace mir
++{
++namespace graphics
++{
++namespace atomic
++{
++/**
++ * The device's converter of protected client buffers into what a plane takes
++ * (see mir/graphics/protected_buffer_converter.h for the module's side)
++ */
++class ProtectedBufferConverter : public std::enable_shared_from_this<ProtectedBufferConverter>
++{
++public:
++    /**
++     * The module named by MIR_PROTECTED_BUFFER_CONVERTER, loaded the first
++     * time this is called; nullptr when there is none, or it does not load.
++     */
++    static auto instance() -> std::shared_ptr<ProtectedBufferConverter>;
++
++    /** Takes over the module's functions: destroy() is called when this goes */
++    explicit ProtectedBufferConverter(mir_protected_buffer_converter const& module);
++    ~ProtectedBufferConverter();
++
++    enum class Outcome
++    {
++        converted,
++        as_it_is,
++        failed
++    };
++
++    struct Converted
++    {
++        /* The fds are the module's, good while `hold` lives */
++        ClientBufferPassthrough::DmabufDescription description;
++        /* Signals when the content is complete; invalid when it already is */
++        mir::Fd fence;
++        /* Gives the result back to the module when the last copy goes */
++        std::shared_ptr<void> hold;
++    };
++
++    auto convert(
++        ClientBufferPassthrough::DmabufDescription const& source,
++        geometry::Size size,
++        std::vector<uint32_t> const& formats,
++        Converted& result) -> Outcome;
++
++private:
++    ProtectedBufferConverter(ProtectedBufferConverter const&) = delete;
++    ProtectedBufferConverter& operator=(ProtectedBufferConverter const&) = delete;
++
++    mir_protected_buffer_converter const module;
++};
++}
++}
++}
++
++#endif /* MIR_GRAPHICS_GBM_ATOMIC_KMS_PROTECTED_BUFFER_CONVERTER_H_ */
+--- /dev/null
++++ b/src/platforms/atomic-kms/server/kms/underlay.cpp
+@@ -0,0 +1,122 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "underlay.h"
++
++#include <algorithm>
++#include <drm_fourcc.h>
++#include <xf86drmMode.h>
++
++namespace mga = mir::graphics::atomic;
++namespace geom = mir::geometry;
++
++namespace
++{
++auto takes_premultiplied_argb(mga::PlaneDescription const& plane) -> bool
++{
++    return plane.premultiplied_blend &&
++        std::find(plane.formats.begin(), plane.formats.end(), DRM_FORMAT_ARGB8888) != plane.formats.end();
++}
++}
++
++auto mga::choose_underlay_layout(std::vector<PlaneDescription> const& planes, uint32_t primary_plane)
++    -> std::optional<UnderlayLayout>
++{
++    auto const primary = std::find_if(
++        planes.begin(),
++        planes.end(),
++        [primary_plane](auto const& plane) { return plane.id == primary_plane; });
++    if (primary == planes.end() || !primary->zpos)
++    {
++        return std::nullopt;
++    }
++
++    PlaneDescription const* below{nullptr};
++    PlaneDescription const* above{nullptr};
++    for (auto const& plane : planes)
++    {
++        if (plane.id == primary_plane || plane.type != DRM_PLANE_TYPE_OVERLAY || !plane.zpos)
++        {
++            continue;
++        }
++        if (*plane.zpos < *primary->zpos)
++        {
++            if (!below || *plane.zpos > *below->zpos)
++            {
++                below = &plane;
++            }
++        }
++        else if (*plane.zpos > *primary->zpos && takes_premultiplied_argb(plane))
++        {
++            if (!above || *plane.zpos < *above->zpos)
++            {
++                above = &plane;
++            }
++        }
++    }
++
++    if (below && takes_premultiplied_argb(*primary))
++    {
++        return UnderlayLayout{below->id, primary_plane};
++    }
++    if (above)
++    {
++        return UnderlayLayout{primary_plane, above->id};
++    }
++    return std::nullopt;
++}
++
++auto mga::underlay_geometry(geom::Size buffer_size, geom::Rectangle const& position, geom::Size output_size)
++    -> std::optional<Underlay>
++{
++    int64_t const buffer_w = buffer_size.width.as_int();
++    int64_t const buffer_h = buffer_size.height.as_int();
++    int64_t const pos_x = position.top_left.x.as_int();
++    int64_t const pos_y = position.top_left.y.as_int();
++    int64_t const pos_w = position.size.width.as_int();
++    int64_t const pos_h = position.size.height.as_int();
++
++    if (buffer_w <= 0 || buffer_h <= 0 || pos_w <= 0 || pos_h <= 0)
++    {
++        return std::nullopt;
++    }
++
++    auto const left = std::max<int64_t>(pos_x, 0);
++    auto const top = std::max<int64_t>(pos_y, 0);
++    auto const right = std::min<int64_t>(pos_x + pos_w, output_size.width.as_int());
++    auto const bottom = std::min<int64_t>(pos_y + pos_h, output_size.height.as_int());
++    if (right <= left || bottom <= top)
++    {
++        return std::nullopt;
++    }
++
++    /* The part of the buffer that the part on the output shows, in 16.16 */
++    Underlay result{};
++    result.src_x = static_cast<uint32_t>(((left - pos_x) * buffer_w << 16) / pos_w);
++    result.src_y = static_cast<uint32_t>(((top - pos_y) * buffer_h << 16) / pos_h);
++    result.src_w = static_cast<uint32_t>(((right - left) * buffer_w << 16) / pos_w);
++    result.src_h = static_cast<uint32_t>(((bottom - top) * buffer_h << 16) / pos_h);
++    result.crtc_x = static_cast<int32_t>(left);
++    result.crtc_y = static_cast<int32_t>(top);
++    result.crtc_w = static_cast<uint32_t>(right - left);
++    result.crtc_h = static_cast<uint32_t>(bottom - top);
++    result.in_fence_fd = -1;
++    if (result.src_w == 0 || result.src_h == 0)
++    {
++        return std::nullopt;
++    }
++    return result;
++}
+--- /dev/null
++++ b/src/platforms/atomic-kms/server/kms/underlay.h
+@@ -0,0 +1,109 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_GRAPHICS_GBM_ATOMIC_KMS_UNDERLAY_H_
++#define MIR_GRAPHICS_GBM_ATOMIC_KMS_UNDERLAY_H_
++
++#include <mir/geometry/rectangle.h>
++#include <mir/geometry/size.h>
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace mir
++{
++namespace graphics
++{
++namespace atomic
++{
++/**
++ * A framebuffer on the plane below the one an output's own content is on: a
++ * client buffer shown as it is (protected video, which the GPU may not read),
++ * through a transparent hole in that content.
++ */
++struct Underlay
++{
++    uint32_t fb_id;
++
++    /* The part of the framebuffer to show, in 16.16 fixed point */
++    uint32_t src_x;
++    uint32_t src_y;
++    uint32_t src_w;
++    uint32_t src_h;
++
++    /* Where on the CRTC, in pixels */
++    int32_t crtc_x;
++    int32_t crtc_y;
++    uint32_t crtc_w;
++    uint32_t crtc_h;
++
++    /* -1, or a sync file: the framebuffer's content is complete when it signals */
++    int in_fence_fd;
++};
++
++/** What plane selection needs to know of a plane that can be put on the output's CRTC */
++struct PlaneDescription
++{
++    uint32_t id;
++    /* DRM_PLANE_TYPE_* */
++    uint64_t type;
++    /* The "zpos" property: higher is nearer the viewer. None when the driver does not say. */
++    std::optional<uint64_t> zpos;
++    std::vector<uint32_t> formats;
++    /* "pixel blend mode" has "Pre-multiplied" */
++    bool premultiplied_blend;
++};
++
++/**
++ * The two planes for showing a framebuffer below the output's own content
++ *
++ * One of them is the output's primary plane. Its content then goes on
++ * `above`, as premultiplied ARGB8888, and the other framebuffer on `below`.
++ */
++struct UnderlayLayout
++{
++    uint32_t below;
++    uint32_t above;
++};
++
++/**
++ * Chooses the planes for an underlay by their zpos
++ *
++ * Preferably an overlay plane below the primary plane (the nearest one), the
++ * content staying where it is; else the nearest overlay plane above the
++ * primary plane takes the content and the primary plane the underlay. The
++ * plane that gets the content must take ARGB8888 and blend it premultiplied.
++ * Cursor planes are left alone.
++ *
++ * \return nothing when the primary plane does not say its zpos, or no plane fits
++ */
++auto choose_underlay_layout(std::vector<PlaneDescription> const& planes, uint32_t primary_plane)
++    -> std::optional<UnderlayLayout>;
++
++/**
++ * Where a whole buffer shown at `position` (in the output's pixels, scaled to
++ * its size) goes, cut to the output
++ *
++ * \return fb_id 0 and no fence; nothing when no part of it is on the output
++ */
++auto underlay_geometry(geometry::Size buffer_size, geometry::Rectangle const& position, geometry::Size output_size)
++    -> std::optional<Underlay>;
++}
++}
++}
++
++#endif /* MIR_GRAPHICS_GBM_ATOMIC_KMS_UNDERLAY_H_ */
+--- a/tests/unit-tests/platforms/atomic-kms/kms/CMakeLists.txt
++++ b/tests/unit-tests/platforms/atomic-kms/kms/CMakeLists.txt
+@@ -1,6 +1,10 @@
+ mir_add_wrapped_executable(mir_unit_tests_atomic-kms NOINSTALL
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_cursor.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_protected_dmabuf.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_underlay.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_protected_buffer_converter.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_display_sink_passthrough.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_atomic_kms_output_underlay.cpp
+ )
+ 
+ add_dependencies(mir_unit_tests_atomic-kms GMock)
+--- a/tests/unit-tests/platforms/atomic-kms/kms/mock_kms_output.h
++++ b/tests/unit-tests/platforms/atomic-kms/kms/mock_kms_output.h
+@@ -38,6 +38,9 @@ public:
+     MOCK_METHOD(bool, has_crtc_mismatch, (), (override));
+     MOCK_METHOD(void, clear_crtc, (), (override));
+     MOCK_METHOD(bool, page_flip, (graphics::FBHandle const&), (override));
++    MOCK_METHOD(std::vector<uint32_t>, underlay_formats, (), (override));
++    MOCK_METHOD(bool, test_underlay, (graphics::FBHandle const&, graphics::atomic::Underlay const&), (override));
++    MOCK_METHOD(bool, page_flip_with_underlay, (graphics::FBHandle const&, graphics::atomic::Underlay const&), (override));
+     MOCK_METHOD(void, set_cursor_image, (gbm_bo*), (override));
+     MOCK_METHOD(void, move_cursor, (geometry::Point), (override));
+     MOCK_METHOD(bool, clear_cursor, (), (override));
+--- /dev/null
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_atomic_kms_output_underlay.cpp
+@@ -0,0 +1,680 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/platforms/atomic-kms/server/kms/atomic_kms_output.h"
++#include <mir/graphics/kms_framebuffer.h>
++#include <mir/graphics/kms/drm_mode_resources.h>
++#include <mir/test/doubles/mock_drm.h>
++
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++#include <algorithm>
++#include <cstring>
++#include <map>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++namespace mg = mir::graphics;
++namespace mga = mir::graphics::atomic;
++namespace mgk = mir::graphics::kms;
++namespace geom = mir::geometry;
++namespace mtd = mir::test::doubles;
++using namespace ::testing;
++
++/*
++ * libdrm's atomic requests, which mtd::MockDRM does not have: the test's own,
++ * so that what a commit carries can be looked at. (A definition in the
++ * executable takes the place of the library's.)
++ */
++struct _drmModeAtomicReq
++{
++    struct Property
++    {
++        uint32_t object;
++        uint32_t property;
++        uint64_t value;
++    };
++    std::vector<Property> properties;
++};
++
++namespace
++{
++struct Commit
++{
++    std::vector<_drmModeAtomicReq::Property> properties;
++    uint32_t flags;
++};
++
++struct AtomicCommits
++{
++    std::vector<Commit> commits;
++    /* What the next commits return, first one first; 0 when used up */
++    std::vector<int> results;
++};
++
++AtomicCommits* atomic_commits{nullptr};
++}
++
++extern "C"
++{
++drmModeAtomicReqPtr drmModeAtomicAlloc(void)
++{
++    return new _drmModeAtomicReq;
++}
++
++void drmModeAtomicFree(drmModeAtomicReqPtr req)
++{
++    delete req;
++}
++
++int drmModeAtomicAddProperty(drmModeAtomicReqPtr req, uint32_t object_id, uint32_t property_id, uint64_t value)
++{
++    req->properties.push_back({object_id, property_id, value});
++    return static_cast<int>(req->properties.size());
++}
++
++int drmModeAtomicCommit(int, drmModeAtomicReqPtr req, uint32_t flags, void*)
++{
++    if (!atomic_commits)
++    {
++        ADD_FAILURE() << "Atomic commit outside a test that expects any";
++        return -EINVAL;
++    }
++    atomic_commits->commits.push_back({req->properties, flags});
++    if (atomic_commits->results.empty())
++        return 0;
++    auto const result = atomic_commits->results.front();
++    atomic_commits->results.erase(atomic_commits->results.begin());
++    return result;
++}
++
++int drmModeCreatePropertyBlob(int, void const*, size_t, uint32_t* id)
++{
++    *id = 900;
++    return 0;
++}
++
++int drmModeDestroyPropertyBlob(int, uint32_t)
++{
++    return 0;
++}
++}
++
++namespace
++{
++class StubFramebuffer : public mg::FBHandle
++{
++public:
++    StubFramebuffer(uint32_t fb_id, geom::Size size)
++        : fb_id{fb_id},
++          size_{size}
++    {
++    }
++
++    operator uint32_t() const override
++    {
++        return fb_id;
++    }
++
++    auto size() const -> geom::Size override
++    {
++        return size_;
++    }
++
++private:
++    uint32_t const fb_id;
++    geom::Size const size_;
++};
++
++/* DRM objects' properties, which mtd::MockDRM does not have either */
++class FakeProperties
++{
++public:
++    static constexpr uint64_t blend_none = 1;
++    static constexpr uint64_t blend_premultiplied = 0;
++    static constexpr uint64_t blend_coverage = 2;
++
++    FakeProperties()
++    {
++        blend_enums[0].value = blend_none;
++        strcpy(blend_enums[0].name, "None");
++        blend_enums[1].value = blend_premultiplied;
++        strcpy(blend_enums[1].name, "Pre-multiplied");
++        blend_enums[2].value = blend_coverage;
++        strcpy(blend_enums[2].name, "Coverage");
++    }
++
++    auto id(std::string const& name) -> uint32_t
++    {
++        auto const found = ids.find(name);
++        if (found != ids.end())
++            return found->second;
++
++        auto const new_id = static_cast<uint32_t>(100 + ids.size());
++        ids[name] = new_id;
++        auto& property = properties[new_id];
++        property = drmModePropertyRes{};
++        property.prop_id = new_id;
++        strncpy(property.name, name.c_str(), DRM_PROP_NAME_LEN - 1);
++        if (name == "pixel blend mode")
++        {
++            property.flags = DRM_MODE_PROP_ENUM;
++            property.count_enums = 3;
++            property.enums = blend_enums;
++        }
++        else
++        {
++            property.flags = DRM_MODE_PROP_RANGE;
++        }
++        return new_id;
++    }
++
++    void set(uint32_t object, std::string const& name, uint64_t value)
++    {
++        auto& of_object = objects[object];
++        auto const property = id(name);
++        auto const found = std::find(of_object.ids.begin(), of_object.ids.end(), property);
++        if (found != of_object.ids.end())
++        {
++            of_object.values[static_cast<size_t>(found - of_object.ids.begin())] = value;
++        }
++        else
++        {
++            of_object.ids.push_back(property);
++            of_object.values.push_back(value);
++        }
++    }
++
++    auto get(uint32_t object) -> drmModeObjectPropertiesPtr
++    {
++        auto& of_object = objects[object];
++        of_object.result.count_props = static_cast<uint32_t>(of_object.ids.size());
++        of_object.result.props = of_object.ids.data();
++        of_object.result.prop_values = of_object.values.data();
++        return &of_object.result;
++    }
++
++    auto property(uint32_t id) -> drmModePropertyPtr
++    {
++        auto const found = properties.find(id);
++        return found != properties.end() ? &found->second : nullptr;
++    }
++
++private:
++    struct Object
++    {
++        std::vector<uint32_t> ids;
++        std::vector<uint64_t> values;
++        drmModeObjectProperties result{};
++    };
++
++    drm_mode_property_enum blend_enums[3]{};
++    std::map<std::string, uint32_t> ids;
++    std::map<uint32_t, drmModePropertyRes> properties;
++    std::map<uint32_t, Object> objects;
++};
++
++struct AtomicKMSOutputUnderlay : Test
++{
++    static constexpr uint32_t crtc_id = 10;
++    static constexpr uint32_t encoder_id = 20;
++    static constexpr uint32_t connector_id = 30;
++    static constexpr uint32_t primary_plane = 40;
++    static constexpr uint32_t overlay_plane = 41;
++    static constexpr uint32_t upper_overlay_plane = 42;
++    static constexpr uint32_t cursor_plane = 54;
++    static constexpr uint32_t mode_blob = 900;
++
++    AtomicKMSOutputUnderlay()
++    {
++        atomic_commits = &commits;
++
++        mode = mtd::FakeDRMResources::create_mode(2000, 1200, 150000, 2100, 1250, mtd::FakeDRMResources::PreferredMode);
++        modes.push_back(mode);
++
++        mock_drm.reset(drm_device);
++        mock_drm.add_crtc(drm_device, crtc_id, mode);
++        mock_drm.add_encoder(drm_device, encoder_id, crtc_id, 0x1);
++        mock_drm.add_connector(
++            drm_device, connector_id, DRM_MODE_CONNECTOR_DSI, DRM_MODE_CONNECTED, encoder_id,
++            modes, possible_encoders, geom::Size{});
++        mock_drm.prepare(drm_device);
++
++        // The fake CRTC says nothing of its size; the real one has its mode's
++        crtc.crtc_id = crtc_id;
++        crtc.mode = mode;
++        crtc.mode_valid = 1;
++        crtc.width = 2000;
++        crtc.height = 1200;
++        ON_CALL(mock_drm, drmModeGetCrtc(_, crtc_id)).WillByDefault(Return(&crtc));
++
++        ON_CALL(mock_drm, drmModeGetPlaneResources(_))
++            .WillByDefault(
++                [this](int)
++                {
++                    plane_resources.count_planes = static_cast<uint32_t>(plane_ids.size());
++                    plane_resources.planes = plane_ids.data();
++                    return &plane_resources;
++                });
++        ON_CALL(mock_drm, drmModeGetPlane(_, _))
++            .WillByDefault(
++                [this](int, uint32_t id) -> drmModePlanePtr
++                {
++                    auto const found = planes.find(id);
++                    return found != planes.end() ? &found->second : nullptr;
++                });
++        ON_CALL(mock_drm, drmModeObjectGetProperties(_, _, _))
++            .WillByDefault([this](int, uint32_t id, uint32_t) { return properties.get(id); });
++        ON_CALL(mock_drm, drmModeGetProperty(_, _))
++            .WillByDefault([this](int, uint32_t id) { return properties.property(id); });
++
++        properties.set(connector_id, "CRTC_ID", crtc_id);
++        properties.set(crtc_id, "ACTIVE", 1);
++        properties.set(crtc_id, "MODE_ID", 0);
++    }
++
++    ~AtomicKMSOutputUnderlay()
++    {
++        atomic_commits = nullptr;
++    }
++
++    void add_plane(uint32_t id, uint64_t type, std::optional<uint64_t> zpos, bool with_fence = true)
++    {
++        plane_ids.push_back(id);
++        auto& plane = planes[id];
++        plane = drmModePlane{};
++        plane.plane_id = id;
++        plane.possible_crtcs = 0x1;
++        plane.count_formats = static_cast<uint32_t>(formats.size());
++        plane.formats = formats.data();
++
++        properties.set(id, "type", type);
++        if (zpos)
++            properties.set(id, "zpos", *zpos);
++        for (auto const name : {
++            "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H"})
++        {
++            properties.set(id, name, 0);
++        }
++        properties.set(id, "pixel blend mode", FakeProperties::blend_none);
++        if (with_fence)
++            properties.set(id, "IN_FENCE_FD", static_cast<uint64_t>(-1));
++    }
++
++    /* As mediatek_drm_v1 has them: zpos is the plane's number, the primary plane is at the bottom */
++    void add_mediatek_planes()
++    {
++        add_plane(primary_plane, DRM_PLANE_TYPE_PRIMARY, 0);
++        add_plane(overlay_plane, DRM_PLANE_TYPE_OVERLAY, 1);
++        add_plane(upper_overlay_plane, DRM_PLANE_TYPE_OVERLAY, 2);
++        add_plane(cursor_plane, DRM_PLANE_TYPE_CURSOR, 14);
++    }
++
++    auto make_output() -> std::unique_ptr<mga::AtomicKMSOutput>
++    {
++        auto output = std::make_unique<mga::AtomicKMSOutput>(
++            mir::Fd{mir::IntOwnedFd{drm_fd}},
++            mgk::get_connector(drm_fd, connector_id));
++        output->configure({0, 0}, 0);
++        return output;
++    }
++
++    /* The value a commit sets for a property of an object; nothing when it does not touch it */
++    auto value_in(Commit const& commit, uint32_t object, char const* name) -> std::optional<uint64_t>
++    {
++        auto const property = properties.id(name);
++        std::optional<uint64_t> result;
++        for (auto const& p : commit.properties)
++        {
++            if (p.object == object && p.property == property)
++                result = p.value;
++        }
++        return result;
++    }
++
++    auto touches(Commit const& commit, uint32_t object) -> bool
++    {
++        return std::any_of(
++            commit.properties.begin(),
++            commit.properties.end(),
++            [object](auto const& p) { return p.object == object; });
++    }
++
++    auto last_commit() -> Commit const&
++    {
++        return commits.commits.back();
++    }
++
++    /* The content alone, full screen, on this plane */
++    void expect_content_on(Commit const& commit, uint32_t plane, uint32_t fb_id)
++    {
++        EXPECT_THAT(value_in(commit, plane, "FB_ID"), Eq(std::optional<uint64_t>{fb_id}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_ID"), Eq(std::optional<uint64_t>{crtc_id}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_X"), Eq(std::optional<uint64_t>{0}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_Y"), Eq(std::optional<uint64_t>{0}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_W"), Eq(std::optional<uint64_t>{2000u << 16}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_H"), Eq(std::optional<uint64_t>{1200u << 16}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_X"), Eq(std::optional<uint64_t>{0}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_Y"), Eq(std::optional<uint64_t>{0}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_W"), Eq(std::optional<uint64_t>{2000}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_H"), Eq(std::optional<uint64_t>{1200}));
++    }
++
++    void expect_video_on(Commit const& commit, uint32_t plane)
++    {
++        EXPECT_THAT(value_in(commit, plane, "FB_ID"), Eq(std::optional<uint64_t>{video.fb_id}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_ID"), Eq(std::optional<uint64_t>{crtc_id}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_X"), Eq(std::optional<uint64_t>{video.src_x}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_Y"), Eq(std::optional<uint64_t>{video.src_y}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_W"), Eq(std::optional<uint64_t>{video.src_w}));
++        EXPECT_THAT(value_in(commit, plane, "SRC_H"), Eq(std::optional<uint64_t>{video.src_h}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_X"), Eq(std::optional<uint64_t>{100}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_Y"), Eq(std::optional<uint64_t>{200}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_W"), Eq(std::optional<uint64_t>{1280}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_H"), Eq(std::optional<uint64_t>{720}));
++    }
++
++    void expect_plane_off(Commit const& commit, uint32_t plane)
++    {
++        EXPECT_THAT(value_in(commit, plane, "FB_ID"), Eq(std::optional<uint64_t>{0}));
++        EXPECT_THAT(value_in(commit, plane, "CRTC_ID"), Eq(std::optional<uint64_t>{0}));
++    }
++
++    char const* const drm_device = "/dev/dri/card0";
++    NiceMock<mtd::MockDRM> mock_drm;
++    int const drm_fd{open(drm_device, 0, 0)};
++    AtomicCommits commits;
++    FakeProperties properties;
++
++    drmModeModeInfo mode;
++    std::vector<drmModeModeInfo> modes;
++    std::vector<uint32_t> possible_encoders{encoder_id};
++    drmModeCrtc crtc{};
++    drmModePlaneRes plane_resources{};
++    std::vector<uint32_t> plane_ids;
++    std::map<uint32_t, drmModePlane> planes;
++    std::vector<uint32_t> formats{DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_YUYV};
++
++    geom::Size const screen{2000, 1200};
++    StubFramebuffer const frame1{1, screen};
++    StubFramebuffer const frame2{2, screen};
++    StubFramebuffer const frame3{3, screen};
++    mga::Underlay const video{77, 0, 0, 1280u << 16, 720u << 16, 100, 200, 1280, 720, -1};
++};
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_plain_flip_touches_the_primary_plane_alone)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++
++    ASSERT_TRUE(output->page_flip(frame1));
++
++    ASSERT_THAT(commits.commits.size(), Eq(1u));
++    EXPECT_THAT(last_commit().flags, Eq(0u));
++    expect_content_on(last_commit(), primary_plane, 1);
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "pixel blend mode"), Eq(std::nullopt));
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++    EXPECT_FALSE(touches(last_commit(), upper_overlay_plane));
++    EXPECT_FALSE(touches(last_commit(), cursor_plane));
++    // crtc: MODE_ID; connector: CRTC_ID; the plane's ten
++    EXPECT_THAT(last_commit().properties.size(), Eq(12u));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, the_plane_below_is_the_primary_plane_when_that_is_at_the_bottom)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++
++    EXPECT_THAT(output->underlay_formats(), ElementsAreArray(formats));
++    // Looking is all it did
++    EXPECT_THAT(commits.commits, IsEmpty());
++}
++
++TEST_F(AtomicKMSOutputUnderlay, no_plane_below_when_the_driver_does_not_say_how_planes_stack)
++{
++    add_plane(primary_plane, DRM_PLANE_TYPE_PRIMARY, std::nullopt);
++    add_plane(overlay_plane, DRM_PLANE_TYPE_OVERLAY, std::nullopt);
++    auto const output = make_output();
++
++    EXPECT_THAT(output->underlay_formats(), IsEmpty());
++    EXPECT_FALSE(output->test_underlay(frame1, video));
++    EXPECT_FALSE(output->page_flip_with_underlay(frame1, video));
++    EXPECT_THAT(commits.commits, IsEmpty());
++
++    // And the output works as ever
++    EXPECT_TRUE(output->page_flip(frame1));
++    expect_content_on(last_commit(), primary_plane, 1);
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, the_test_commit_is_test_only_and_carries_both_planes)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++
++    ASSERT_TRUE(output->test_underlay(frame1, video));
++
++    ASSERT_THAT(commits.commits.size(), Eq(1u));
++    EXPECT_THAT(last_commit().flags, Eq(uint32_t{DRM_MODE_ATOMIC_TEST_ONLY}));
++    // The content, blended, on the plane above; the client's buffer where the content was
++    expect_content_on(last_commit(), overlay_plane, 1);
++    EXPECT_THAT(
++        value_in(last_commit(), overlay_plane, "pixel blend mode"),
++        Eq(std::optional<uint64_t>{FakeProperties::blend_premultiplied}));
++    expect_video_on(last_commit(), primary_plane);
++    EXPECT_FALSE(touches(last_commit(), upper_overlay_plane));
++    EXPECT_FALSE(touches(last_commit(), cursor_plane));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_refused_test_changes_nothing)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    commits.results = {-EINVAL};
++
++    EXPECT_FALSE(output->test_underlay(frame1, video));
++
++    // The next flip is the plain one, with nothing to undo
++    ASSERT_TRUE(output->page_flip(frame2));
++    expect_content_on(last_commit(), primary_plane, 2);
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++    EXPECT_THAT(last_commit().properties.size(), Eq(12u));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_passed_test_changes_nothing_either)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++
++    ASSERT_TRUE(output->test_underlay(frame1, video));
++    ASSERT_TRUE(output->page_flip(frame2));
++
++    expect_content_on(last_commit(), primary_plane, 2);
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++    EXPECT_THAT(last_commit().properties.size(), Eq(12u));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, the_flip_with_a_buffer_below_is_one_blocking_commit_of_both_planes)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, video));
++
++    ASSERT_THAT(commits.commits.size(), Eq(1u));
++    EXPECT_THAT(last_commit().flags, Eq(0u));
++    expect_content_on(last_commit(), overlay_plane, 1);
++    EXPECT_THAT(
++        value_in(last_commit(), overlay_plane, "pixel blend mode"),
++        Eq(std::optional<uint64_t>{FakeProperties::blend_premultiplied}));
++    expect_video_on(last_commit(), primary_plane);
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "IN_FENCE_FD"), Eq(std::nullopt));
++    EXPECT_THAT(value_in(last_commit(), crtc_id, "MODE_ID"), Eq(std::optional<uint64_t>{mode_blob}));
++    EXPECT_THAT(value_in(last_commit(), connector_id, "CRTC_ID"), Eq(std::optional<uint64_t>{crtc_id}));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, the_next_plain_flip_takes_the_content_back_and_the_plane_above_off)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, video));
++
++    ASSERT_TRUE(output->page_flip(frame2));
++
++    // In the same commit
++    ASSERT_THAT(commits.commits.size(), Eq(2u));
++    expect_content_on(last_commit(), primary_plane, 2);
++    expect_plane_off(last_commit(), overlay_plane);
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "pixel blend mode"), Eq(std::nullopt));
++
++    // Once: after it, flips are the plain ones again
++    ASSERT_TRUE(output->page_flip(frame3));
++    expect_content_on(last_commit(), primary_plane, 3);
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++    EXPECT_THAT(last_commit().properties.size(), Eq(12u));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_modeset_takes_the_plane_above_off_too)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, video));
++
++    ASSERT_TRUE(output->set_crtc(frame2));
++
++    EXPECT_THAT(last_commit().flags, Eq(uint32_t{DRM_MODE_ATOMIC_ALLOW_MODESET}));
++    expect_content_on(last_commit(), primary_plane, 2);
++    expect_plane_off(last_commit(), overlay_plane);
++
++    ASSERT_TRUE(output->set_crtc(frame3));
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, clearing_the_output_takes_both_planes_off)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, video));
++
++    output->clear_crtc();
++
++    expect_plane_off(last_commit(), primary_plane);
++    expect_plane_off(last_commit(), overlay_plane);
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_failed_flip_with_a_buffer_below_leaves_the_plain_flip_to_do)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    commits.results = {-EINVAL};
++
++    EXPECT_FALSE(output->page_flip_with_underlay(frame1, video));
++
++    // Nothing was shown, so nothing is undone, and the CRTC is the one it was
++    ASSERT_TRUE(output->page_flip(frame1));
++    ASSERT_THAT(commits.commits.size(), Eq(2u));
++    expect_content_on(last_commit(), primary_plane, 1);
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++    EXPECT_THAT(last_commit().flags, Eq(0u));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_buffer_stays_below_over_consecutive_flips)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, video));
++    ASSERT_TRUE(output->page_flip_with_underlay(frame2, video));
++
++    expect_content_on(last_commit(), overlay_plane, 2);
++    expect_video_on(last_commit(), primary_plane);
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_fence_goes_with_the_real_commit_only)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    auto with_fence = video;
++    with_fence.in_fence_fd = 33;
++
++    ASSERT_TRUE(output->test_underlay(frame1, with_fence));
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "IN_FENCE_FD"), Eq(std::nullopt));
++
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, with_fence));
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "IN_FENCE_FD"), Eq(std::optional<uint64_t>{33}));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_buffer_cut_at_the_left_edge_keeps_its_place)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    auto const cut = *mga::underlay_geometry({1280, 720}, {{-100, 0}, {1280, 720}}, screen);
++
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, cut));
++
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "CRTC_X"), Eq(std::optional<uint64_t>{0}));
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "SRC_X"), Eq(std::optional<uint64_t>{100u << 16}));
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "CRTC_W"), Eq(std::optional<uint64_t>{1180}));
++}
++
++TEST_F(AtomicKMSOutputUnderlay, a_frame_of_another_size_than_the_mode_is_not_flipped)
++{
++    add_mediatek_planes();
++    auto const output = make_output();
++    StubFramebuffer const small{9, {1280, 720}};
++
++    EXPECT_FALSE(output->page_flip_with_underlay(small, video));
++    EXPECT_FALSE(output->test_underlay(small, video));
++    EXPECT_THAT(commits.commits, IsEmpty());
++}
++
++TEST_F(AtomicKMSOutputUnderlay, content_stays_on_a_primary_plane_that_has_a_plane_below_it)
++{
++    // An overlay plane under the primary one, as drivers with real underlay planes have
++    add_plane(overlay_plane, DRM_PLANE_TYPE_OVERLAY, 0);
++    add_plane(primary_plane, DRM_PLANE_TYPE_PRIMARY, 1);
++    add_plane(upper_overlay_plane, DRM_PLANE_TYPE_OVERLAY, 2);
++    auto const output = make_output();
++
++    ASSERT_TRUE(output->page_flip_with_underlay(frame1, video));
++
++    expect_content_on(last_commit(), primary_plane, 1);
++    EXPECT_THAT(
++        value_in(last_commit(), primary_plane, "pixel blend mode"),
++        Eq(std::optional<uint64_t>{FakeProperties::blend_premultiplied}));
++    expect_video_on(last_commit(), overlay_plane);
++    EXPECT_FALSE(touches(last_commit(), upper_overlay_plane));
++
++    // Back to the content alone: the plane below goes, and the primary plane blends as it did
++    ASSERT_TRUE(output->page_flip(frame2));
++    expect_content_on(last_commit(), primary_plane, 2);
++    expect_plane_off(last_commit(), overlay_plane);
++    EXPECT_THAT(
++        value_in(last_commit(), primary_plane, "pixel blend mode"),
++        Eq(std::optional<uint64_t>{FakeProperties::blend_none}));
++
++    ASSERT_TRUE(output->page_flip(frame3));
++    EXPECT_FALSE(touches(last_commit(), overlay_plane));
++    EXPECT_THAT(value_in(last_commit(), primary_plane, "pixel blend mode"), Eq(std::nullopt));
++}
+--- /dev/null
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_display_sink_passthrough.cpp
+@@ -0,0 +1,614 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/platforms/atomic-kms/server/kms/display_sink.h"
++#include "src/platforms/atomic-kms/server/kms/kms_output.h"
++#include <mir/graphics/buffer_basic.h>
++#include <mir/graphics/client_buffer_passthrough.h>
++#include <mir/graphics/drm_formats.h>
++#include <mir/graphics/kms_framebuffer.h>
++#include <mir/graphics/platform.h>
++#include <mir/renderer/sw/pixel_source.h>
++#include <mir/test/doubles/mock_display_report.h>
++#include <mir/test/doubles/mock_drm.h>
++#include <mir/test/doubles/mock_gbm.h>
++#include "mock_kms_output.h"
++
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <xf86drm.h>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++namespace mg = mir::graphics;
++namespace mga = mir::graphics::atomic;
++namespace geom = mir::geometry;
++namespace mt = mir::test;
++namespace mtd = mt::doubles;
++using mt::MockKMSOutput;
++using namespace ::testing;
++
++namespace
++{
++/* Read by Mir the first time it is asked, which is after this: pass-through is switched on for this binary */
++[[maybe_unused]] auto const environment_set = setenv("MIR_CLIENT_BUFFER_PASSTHROUGH", "1", 1);
++
++class StubFramebuffer : public mg::FBHandle
++{
++public:
++    StubFramebuffer(uint32_t fb_id, geom::Size size)
++        : fb_id{fb_id},
++          size_{size}
++    {
++    }
++
++    operator uint32_t() const override
++    {
++        return fb_id;
++    }
++
++    auto size() const -> geom::Size override
++    {
++        return size_;
++    }
++
++private:
++    uint32_t const fb_id;
++    geom::Size const size_;
++};
++
++/* A client's protected buffer, as linux-dmabuf makes them */
++class StubProtectedBuffer :
++    public mg::BufferBasic,
++    public mg::NativeBufferBase,
++    public mg::ClientBufferPassthrough
++{
++public:
++    StubProtectedBuffer(uint32_t width, uint32_t height, uint32_t format, int fd)
++    {
++        dmabuf.width = width;
++        dmabuf.height = height;
++        dmabuf.format = format;
++        dmabuf.modifier = DRM_FORMAT_MOD_INVALID;
++        dmabuf.y_inverted = false;
++        dmabuf.planes = {{fd, 0, width * 4}};
++    }
++
++    auto size() const -> geom::Size override
++    {
++        return {static_cast<int>(dmabuf.width), static_cast<int>(dmabuf.height)};
++    }
++
++    auto pixel_format() const -> MirPixelFormat override
++    {
++        return mir_pixel_format_xrgb_8888;
++    }
++
++    auto native_buffer_base() -> mg::NativeBufferBase* override
++    {
++        return this;
++    }
++
++    auto map_readable() const -> std::unique_ptr<mir::renderer::software::Mapping<std::byte const>> override
++    {
++        ADD_FAILURE() << "A protected buffer is never mapped";
++        return nullptr;
++    }
++
++    auto can_pass_through() const -> bool override
++    {
++        return true;
++    }
++
++    auto description() const -> Description const& override
++    {
++        return gralloc;
++    }
++
++    auto is_protected() const -> bool override
++    {
++        return true;
++    }
++
++    void consumed() override
++    {
++        ++times_consumed;
++    }
++
++    auto dmabuf_description() const -> DmabufDescription const* override
++    {
++        return is_dmabuf ? &dmabuf : nullptr;
++    }
++
++    DmabufDescription dmabuf;
++    Description gralloc{};
++    bool is_dmabuf{true};
++    int times_consumed{0};
++};
++
++MATCHER_P(IsFramebuffer, fb_id, "")
++{
++    return static_cast<uint32_t>(arg) == static_cast<uint32_t>(fb_id);
++}
++
++MATCHER_P5(IsUnderlay, fb_id, x, y, w, h, "")
++{
++    return arg.fb_id == static_cast<uint32_t>(fb_id) &&
++        arg.crtc_x == x && arg.crtc_y == y &&
++        arg.crtc_w == static_cast<uint32_t>(w) && arg.crtc_h == static_cast<uint32_t>(h) &&
++        arg.src_x == 0u && arg.src_y == 0u &&
++        arg.src_w == static_cast<uint32_t>(w) << 16 && arg.src_h == static_cast<uint32_t>(h) << 16 &&
++        arg.in_fence_fd == -1;
++}
++
++struct AtomicDisplaySinkPassthrough : Test
++{
++    AtomicDisplaySinkPassthrough()
++    {
++        ON_CALL(*output, max_refresh_rate()).WillByDefault(Return(60));
++        ON_CALL(*output, size()).WillByDefault(Return(screen.size));
++        ON_CALL(*output, drm_fd()).WillByDefault(Return(drm_fd));
++        ON_CALL(*output, page_flip(_)).WillByDefault(Return(true));
++        ON_CALL(*output, set_crtc(_)).WillByDefault(Return(true));
++        ON_CALL(*output, underlay_formats())
++            .WillByDefault(Return(std::vector<uint32_t>{DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_YUYV}));
++        ON_CALL(*output, test_underlay(_, _)).WillByDefault(Return(true));
++        ON_CALL(*output, page_flip_with_underlay(_, _)).WillByDefault(Return(true));
++
++        ON_CALL(mock_drm, drmPrimeFDToHandle(_, _, _))
++            .WillByDefault(DoAll(SetArgPointee<2>(gem_handle), Return(0)));
++        ON_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _))
++            .WillByDefault(
++                [this](auto, auto, auto, auto, auto, auto, auto, uint32_t* fb_id, auto)
++                {
++                    *fb_id = next_fb_id++;
++                    return 0;
++                });
++        ON_CALL(mock_drm, drmModeRmFB(_, _)).WillByDefault(Return(0));
++    }
++
++    auto make_sink() -> std::unique_ptr<mga::DisplaySink>
++    {
++        return std::make_unique<mga::DisplaySink>(
++            mir::Fd{mir::IntOwnedFd{drm_fd}},
++            std::shared_ptr<gbm_device>{mock_gbm.fake_gbm.device, [](auto) {}},
++            mga::BypassOption::allowed,
++            std::make_shared<NiceMock<mtd::MockDisplayReport>>(),
++            output,
++            screen,
++            glm::mat2{1},
++            nullptr);
++    }
++
++    /* What a renderer does to get its output surface: the sink hears the format */
++    void make_content_surface(mga::DisplaySink& sink, uint32_t format)
++    {
++        auto const allocator = sink.acquire_compatible_allocator<mg::GBMDisplayAllocator>();
++        ASSERT_THAT(allocator, NotNull());
++        content_surface = allocator->make_surface(mg::DRMFormat{format}, {});
++    }
++
++    void post_frame(mga::DisplaySink& sink, uint32_t fb_id)
++    {
++        sink.set_next_image(std::make_unique<StubFramebuffer>(fb_id, screen.size));
++        sink.post();
++    }
++
++    /* A sink that has shown a first frame (framebuffer 1) and gives out pass-through */
++    auto make_passthrough_sink() -> std::pair<std::unique_ptr<mga::DisplaySink>, mg::ClientBufferPassthroughSink*>
++    {
++        auto sink = make_sink();
++        make_content_surface(*sink, DRM_FORMAT_ARGB8888);
++        auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++        EXPECT_THAT(passthrough, NotNull());
++        post_frame(*sink, 1);
++        Mock::VerifyAndClearExpectations(output.get());
++        return {std::move(sink), passthrough};
++    }
++
++    NiceMock<mtd::MockDRM> mock_drm;
++    NiceMock<mtd::MockGBM> mock_gbm;
++    int const drm_fd{open("/dev/dri/card0", 0, 0)};
++    geom::Rectangle const screen{{0, 0}, {2000, 1200}};
++    uint32_t const gem_handle{7};
++    uint32_t next_fb_id{55};
++    std::shared_ptr<NiceMock<MockKMSOutput>> const output{std::make_shared<NiceMock<MockKMSOutput>>()};
++    std::unique_ptr<mg::GBMDisplayAllocator::GBMSurface> content_surface;
++
++    std::shared_ptr<StubProtectedBuffer> const video{
++        std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 23)};
++    geom::Rectangle const place{{100, 200}, {1280, 720}};
++};
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, frames_are_posted_as_ever_when_passthrough_is_never_asked_for)
++{
++    auto const sink = make_sink();
++    make_content_surface(*sink, DRM_FORMAT_XRGB8888);
++
++    EXPECT_CALL(*output, underlay_formats()).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(1))).WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++
++    post_frame(*sink, 1);
++    post_frame(*sink, 2);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, is_not_offered_by_an_output_without_a_plane_below)
++{
++    ON_CALL(*output, underlay_formats()).WillByDefault(Return(std::vector<uint32_t>{}));
++    auto const sink = make_sink();
++
++    EXPECT_THAT(sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>(), IsNull());
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_passed_buffer_is_tested_then_flipped_with_the_frame_in_one_commit)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    {
++        InSequence seq;
++        EXPECT_CALL(mock_drm, drmPrimeFDToHandle(drm_fd, 23, _));
++        EXPECT_CALL(mock_drm, drmModeAddFB2(drm_fd, 1280, 720, DRM_FORMAT_XRGB8888, Pointee(gem_handle), Pointee(1280u * 4), Pointee(0u), _, 0));
++        // The framebuffer keeps the memory: the handle is closed again
++        EXPECT_CALL(mock_drm, drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, _));
++        // Asked with the frame that is on screen, nothing shown yet
++        EXPECT_CALL(*output, test_underlay(IsFramebuffer(1), IsUnderlay(55, 100, 200, 1280, 720))).WillOnce(Return(true));
++    }
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++    EXPECT_THAT(video->times_consumed, Eq(0));
++
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(2), IsUnderlay(55, 100, 200, 1280, 720))).WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip(_)).Times(0);
++    EXPECT_CALL(*output, set_crtc(_)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++
++    post_frame(*sink, 2);
++
++    // The client hears its frame was shown
++    EXPECT_THAT(video->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_after_the_flip_that_takes_the_buffer_off_the_screen)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++
++    // The surface is gone: the next frame passes nothing
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip(IsFramebuffer(3))).WillOnce(Return(true));
++        EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    }
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++
++    EXPECT_TRUE(passthrough->pass_below({}));
++    post_frame(*sink, 3);
++
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_frame_without_pass_below_shows_no_buffer)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(3))).WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++
++    post_frame(*sink, 3);
++
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, refuses_and_frees_the_framebuffer_when_the_kernel_would_not_take_the_commit)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(Return(false));
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++
++    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // The frame goes alone: its hole stays empty
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    post_frame(*sink, 2);
++
++    // Not shown: the caller tells the client
++    EXPECT_THAT(video->times_consumed, Eq(0));
++    Mock::VerifyAndClearExpectations(output.get());
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, falls_back_to_the_frame_alone_when_the_commit_fails_after_all)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(2), _)).WillOnce(Return(false));
++        EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    }
++    // It was never on a plane
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++
++    post_frame(*sink, 2);
++
++    // The client must not wait for a frame callback forever
++    EXPECT_THAT(video->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_buffer_on_screen_keeps_its_framebuffer_until_the_plain_flip_when_its_next_flip_fails)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++
++    {
++        InSequence seq;
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), _)).WillOnce(Return(false));
++        // Still on the plane until this takes it off
++        EXPECT_CALL(*output, page_flip(IsFramebuffer(3))).WillOnce(Return(true));
++        EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    }
++
++    post_frame(*sink, 3);
++
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_frame_that_needs_a_modeset_goes_alone)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    sink->schedule_set_crtc();
++
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip(_)).Times(0);
++    EXPECT_CALL(*output, set_crtc(IsFramebuffer(2))).WillOnce(Return(true));
++
++    post_frame(*sink, 2);
++
++    EXPECT_THAT(video->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_buffer_on_screen_passed_again_needs_no_new_framebuffer_or_test)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(_, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeRmFB(_, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlay(55, 100, 200, 1280, 720))).WillOnce(Return(true));
++
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 3);
++
++    EXPECT_THAT(video->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_next_buffer_of_a_video_replaces_the_framebuffer_without_another_test)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++
++    auto const next_video = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    {
++        InSequence seq;
++        EXPECT_CALL(mock_drm, drmPrimeFDToHandle(drm_fd, 24, _));
++        EXPECT_CALL(mock_drm, drmModeAddFB2(drm_fd, 1280, 720, _, _, _, _, _, _));
++        EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlay(56, 100, 200, 1280, 720))).WillOnce(Return(true));
++        // The one before it is off the plane now
++        EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    }
++
++    EXPECT_TRUE(passthrough->pass_below({{next_video, place}}));
++    post_frame(*sink, 3);
++
++    EXPECT_THAT(next_video->times_consumed, Eq(1));
++    Mock::VerifyAndClearExpectations(output.get());
++    Mock::VerifyAndClearExpectations(&mock_drm);
++
++    // A video that moved is asked about again
++    auto const moved_video = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 25);
++    EXPECT_CALL(*output, test_underlay(IsFramebuffer(3), IsUnderlay(57, 0, 0, 1280, 720))).WillOnce(Return(true));
++    EXPECT_TRUE(passthrough->pass_below({{moved_video, {{0, 0}, {1280, 720}}}}));
++    Mock::VerifyAndClearExpectations(output.get());
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_part_of_a_buffer_on_the_output_is_shown)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    mga::Underlay shown{};
++    EXPECT_CALL(*output, test_underlay(_, _)).WillOnce(DoAll(SaveArg<1>(&shown), Return(true)));
++
++    EXPECT_TRUE(passthrough->pass_below({{video, {{-100, 600}, {1280, 720}}}}));
++
++    EXPECT_THAT(shown.crtc_x, Eq(0));
++    EXPECT_THAT(shown.crtc_y, Eq(600));
++    EXPECT_THAT(shown.crtc_w, Eq(1180u));
++    EXPECT_THAT(shown.crtc_h, Eq(600u));
++    EXPECT_THAT(shown.src_x, Eq(100u << 16));
++    EXPECT_THAT(shown.src_y, Eq(0u));
++    EXPECT_THAT(shown.src_w, Eq(1180u << 16));
++    EXPECT_THAT(shown.src_h, Eq(600u << 16));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, one_plane_below_shows_one_buffer)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    auto const other = std::make_shared<StubProtectedBuffer>(640, 360, DRM_FORMAT_XRGB8888, 24);
++
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->pass_below({{video, place}, {other, {{0, 0}, {640, 360}}}}));
++
++    // And shows none
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip(IsFramebuffer(2))).WillOnce(Return(true));
++    post_frame(*sink, 2);
++    Mock::VerifyAndClearExpectations(output.get());
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, refuses_what_a_plane_cannot_show)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeAddFB2WithModifiers(_, _, _, _, _, _, _, _, _, _)).Times(0);
++
++    // A gralloc handle (libhybris), which KMS knows nothing of
++    auto const gralloc = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
++    gralloc->is_dmabuf = false;
++    EXPECT_FALSE(passthrough->pass_below({{gralloc, place}}));
++
++    // A format the plane does not list (a decoder's NV12, without a converter)
++    auto const nv12 = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_NV12, 24);
++    EXPECT_FALSE(passthrough->pass_below({{nv12, place}}));
++
++    // Bottom row first
++    auto const inverted = std::make_shared<StubProtectedBuffer>(1280, 720, DRM_FORMAT_XRGB8888, 24);
++    inverted->dmabuf.y_inverted = true;
++    EXPECT_FALSE(passthrough->pass_below({{inverted, place}}));
++
++    // Entirely off the output
++    EXPECT_FALSE(passthrough->pass_below({{video, {{2000, 0}, {1280, 720}}}}));
++
++    // No buffer at all
++    EXPECT_FALSE(passthrough->pass_below({{nullptr, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, refuses_a_tiled_buffer_the_driver_has_no_framebuffer_modifiers_for)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    video->dmabuf.modifier = 0x0b00000000000001;    // DRM_FORMAT_MOD_MTK_16L_32S_TILE
++
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmModeAddFB2WithModifiers(_, _, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(mock_drm, drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, _));
++
++    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_modifier_goes_to_a_driver_that_has_framebuffer_modifiers)
++{
++    ON_CALL(mock_drm, drmGetCap(_, DRM_CAP_ADDFB2_MODIFIERS, _))
++        .WillByDefault(DoAll(SetArgPointee<2>(1), Return(0)));
++    ON_CALL(mock_drm, drmModeAddFB2WithModifiers(_, _, _, _, _, _, _, _, _, _))
++        .WillByDefault(DoAll(SetArgPointee<8>(77), Return(0)));
++    auto const [sink, passthrough] = make_passthrough_sink();
++    video->dmabuf.modifier = DRM_FORMAT_MOD_LINEAR;
++
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(
++        mock_drm,
++        drmModeAddFB2WithModifiers(
++            drm_fd, 1280, 720, DRM_FORMAT_XRGB8888, Pointee(gem_handle), _, _, Pointee(uint64_t{DRM_FORMAT_MOD_LINEAR}), _, DRM_MODE_FB_MODIFIERS));
++    EXPECT_CALL(*output, test_underlay(_, IsUnderlay(77, 100, 200, 1280, 720))).WillOnce(Return(true));
++
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, refuses_when_the_import_fails)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++
++    // As the kernel answers for memory it does not let this client have
++    EXPECT_CALL(mock_drm, drmPrimeFDToHandle(drm_fd, 23, _)).WillOnce(Return(-EINVAL));
++    EXPECT_CALL(mock_drm, drmModeAddFB2(_, _, _, _, _, _, _, _, _)).Times(0);
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++
++    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, needs_content_with_alpha)
++{
++    auto const sink = make_sink();
++    // A renderer that did not make its surface ARGB8888: blended, it would cover the buffer
++    make_content_surface(*sink, DRM_FORMAT_XRGB8888);
++    auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++    ASSERT_THAT(passthrough, NotNull());
++    post_frame(*sink, 1);
++
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, needs_an_upright_output)
++{
++    auto const [sink, passthrough] = make_passthrough_sink();
++    // Rotated by 90 degrees
++    sink->set_transformation(glm::mat2{0, 1, -1, 0}, screen);
++
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, needs_a_frame_on_screen_to_test_with)
++{
++    auto const sink = make_sink();
++    make_content_surface(*sink, DRM_FORMAT_ARGB8888);
++    auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++    ASSERT_THAT(passthrough, NotNull());
++
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->pass_below({{video, place}}));
++
++    post_frame(*sink, 1);
++    Mock::VerifyAndClearExpectations(output.get());
++
++    EXPECT_CALL(*output, test_underlay(IsFramebuffer(1), _)).WillOnce(Return(true));
++    EXPECT_TRUE(passthrough->pass_below({{video, place}}));
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, the_framebuffer_goes_with_the_sink)
++{
++    auto [sink, passthrough] = make_passthrough_sink();
++    ASSERT_TRUE(passthrough->pass_below({{video, place}}));
++    post_frame(*sink, 2);
++
++    EXPECT_CALL(mock_drm, drmModeRmFB(drm_fd, 55));
++    sink.reset();
++    Mock::VerifyAndClearExpectations(&mock_drm);
++}
+--- /dev/null
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_protected_buffer_converter.cpp
+@@ -0,0 +1,236 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/platforms/atomic-kms/server/kms/protected_buffer_converter.h"
++
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++namespace mg = mir::graphics;
++namespace mga = mir::graphics::atomic;
++using namespace ::testing;
++
++namespace
++{
++/* A converter module's side, recording what it is asked */
++struct FakeModule
++{
++    int outcome{MIR_PROTECTED_BUFFER_CONVERTED};
++    mir_protected_buffer_request request{};
++    std::vector<uint32_t> request_formats;
++    mir_protected_buffer_result result{};
++    int converts{0};
++    std::vector<uint64_t> released;
++    bool destroyed{false};
++
++    static int convert(void* self, mir_protected_buffer_request const* request, mir_protected_buffer_result* result)
++    {
++        auto const me = static_cast<FakeModule*>(self);
++        ++me->converts;
++        me->request = *request;
++        me->request_formats.assign(request->formats, request->formats + request->num_formats);
++        if (me->outcome == MIR_PROTECTED_BUFFER_CONVERTED)
++            *result = me->result;
++        return me->outcome;
++    }
++
++    static void release(void* self, uint64_t cookie)
++    {
++        static_cast<FakeModule*>(self)->released.push_back(cookie);
++    }
++
++    static void destroy(void* self)
++    {
++        static_cast<FakeModule*>(self)->destroyed = true;
++    }
++
++    auto functions() -> mir_protected_buffer_converter
++    {
++        return {MIR_PROTECTED_BUFFER_CONVERTER_ABI, this, &convert, &release, &destroy};
++    }
++};
++
++struct ProtectedBufferConverter : Test
++{
++    ProtectedBufferConverter()
++    {
++        source.width = 1920;
++        source.height = 1088;
++        source.format = DRM_FORMAT_NV12;
++        source.modifier = 0x0b00000000000001;   // DRM_FORMAT_MOD_MTK_16L_32S_TILE
++        source.y_inverted = false;
++        source.planes = {{11, 0, 1920}, {11, 1920 * 1088, 1920}};
++
++        module.result.buffer.width = 1280;
++        module.result.buffer.height = 720;
++        module.result.buffer.format = DRM_FORMAT_XRGB8888;
++        module.result.buffer.modifier = DRM_FORMAT_MOD_LINEAR;
++        module.result.buffer.num_planes = 1;
++        module.result.buffer.fds[0] = 23;
++        module.result.buffer.offsets[0] = 0;
++        module.result.buffer.strides[0] = 1280 * 4;
++        module.result.fence_fd = -1;
++        module.result.cookie = 0xc00c1e;
++    }
++
++    FakeModule module;
++    mg::ClientBufferPassthrough::DmabufDescription source;
++    std::vector<uint32_t> const formats{DRM_FORMAT_XRGB8888, DRM_FORMAT_YUYV};
++};
++}
++
++TEST_F(ProtectedBufferConverter, asks_the_module_for_the_size_on_screen)
++{
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    mga::ProtectedBufferConverter::Converted converted;
++
++    ASSERT_THAT(
++        converter->convert(source, {1280, 720}, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::converted));
++
++    EXPECT_THAT(module.request.source.width, Eq(1920u));
++    EXPECT_THAT(module.request.source.height, Eq(1088u));
++    EXPECT_THAT(module.request.source.format, Eq(uint32_t{DRM_FORMAT_NV12}));
++    EXPECT_THAT(module.request.source.modifier, Eq(0x0b00000000000001u));
++    EXPECT_THAT(module.request.source.num_planes, Eq(2u));
++    EXPECT_THAT(module.request.source.fds[0], Eq(11));
++    EXPECT_THAT(module.request.source.fds[1], Eq(11));
++    EXPECT_THAT(module.request.source.fds[2], Eq(-1));
++    EXPECT_THAT(module.request.source.offsets[1], Eq(1920u * 1088u));
++    EXPECT_THAT(module.request.source.strides[1], Eq(1920u));
++    EXPECT_THAT(module.request.width, Eq(1280u));
++    EXPECT_THAT(module.request.height, Eq(720u));
++    EXPECT_THAT(module.request.rotation, Eq(0u));
++    EXPECT_THAT(module.request_formats, ElementsAreArray(formats));
++}
++
++TEST_F(ProtectedBufferConverter, gives_the_modules_buffer_and_returns_it_when_let_go)
++{
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    {
++        mga::ProtectedBufferConverter::Converted converted;
++        ASSERT_THAT(
++            converter->convert(source, {1280, 720}, formats, converted),
++            Eq(mga::ProtectedBufferConverter::Outcome::converted));
++
++        EXPECT_THAT(converted.description.width, Eq(1280u));
++        EXPECT_THAT(converted.description.height, Eq(720u));
++        EXPECT_THAT(converted.description.format, Eq(uint32_t{DRM_FORMAT_XRGB8888}));
++        EXPECT_THAT(converted.description.modifier, Eq(uint64_t{DRM_FORMAT_MOD_LINEAR}));
++        EXPECT_FALSE(converted.description.y_inverted);
++        ASSERT_THAT(converted.description.planes.size(), Eq(1u));
++        EXPECT_THAT(converted.description.planes[0].fd, Eq(23));
++        EXPECT_THAT(converted.description.planes[0].stride, Eq(1280u * 4));
++        EXPECT_THAT(static_cast<int>(converted.fence), Lt(0));
++
++        auto const copy = converted.hold;
++        converted = {};
++        EXPECT_THAT(module.released, IsEmpty());
++    }
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
++
++TEST_F(ProtectedBufferConverter, takes_over_the_fence)
++{
++    int fds[2];
++    ASSERT_THAT(pipe(fds), Eq(0));
++    mir::Fd const other_end{fds[0]};
++    module.result.fence_fd = fds[1];
++
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    {
++        mga::ProtectedBufferConverter::Converted converted;
++        ASSERT_THAT(
++            converter->convert(source, {1280, 720}, formats, converted),
++            Eq(mga::ProtectedBufferConverter::Outcome::converted));
++        EXPECT_THAT(static_cast<int>(converted.fence), Eq(fds[1]));
++    }
++    // Closed with the result
++    EXPECT_THAT(fcntl(fds[1], F_GETFD), Eq(-1));
++}
++
++TEST_F(ProtectedBufferConverter, the_module_may_leave_a_buffer_as_it_is)
++{
++    module.outcome = MIR_PROTECTED_BUFFER_AS_IT_IS;
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, {1280, 720}, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::as_it_is));
++    EXPECT_THAT(converted.hold, IsNull());
++    EXPECT_THAT(module.released, IsEmpty());
++}
++
++TEST_F(ProtectedBufferConverter, a_failure_of_the_module_is_a_failure)
++{
++    module.outcome = -EIO;
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, {1280, 720}, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::failed));
++    EXPECT_THAT(converted.hold, IsNull());
++    EXPECT_THAT(module.released, IsEmpty());
++}
++
++TEST_F(ProtectedBufferConverter, an_unusable_result_is_given_back_at_once)
++{
++    module.result.buffer.num_planes = 0;
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, {1280, 720}, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::failed));
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++}
++
++TEST_F(ProtectedBufferConverter, the_module_is_not_asked_about_buffers_without_planes)
++{
++    source.planes.clear();
++    auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++    mga::ProtectedBufferConverter::Converted converted;
++
++    EXPECT_THAT(
++        converter->convert(source, {1280, 720}, formats, converted),
++        Eq(mga::ProtectedBufferConverter::Outcome::failed));
++    EXPECT_THAT(module.converts, Eq(0));
++}
++
++TEST_F(ProtectedBufferConverter, the_module_lives_as_long_as_its_results)
++{
++    std::shared_ptr<void> hold;
++    {
++        auto const converter = std::make_shared<mga::ProtectedBufferConverter>(module.functions());
++        mga::ProtectedBufferConverter::Converted converted;
++        ASSERT_THAT(
++            converter->convert(source, {1280, 720}, formats, converted),
++            Eq(mga::ProtectedBufferConverter::Outcome::converted));
++        hold = converted.hold;
++    }
++    EXPECT_FALSE(module.destroyed);
++
++    hold.reset();
++
++    EXPECT_THAT(module.released, ElementsAre(0xc00c1eu));
++    EXPECT_TRUE(module.destroyed);
++}
+--- /dev/null
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_underlay.cpp
+@@ -0,0 +1,204 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/platforms/atomic-kms/server/kms/underlay.h"
++
++#include <drm_fourcc.h>
++#include <xf86drmMode.h>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++namespace mga = mir::graphics::atomic;
++namespace geom = mir::geometry;
++using namespace ::testing;
++
++namespace
++{
++auto plane(uint32_t id, uint64_t type, std::optional<uint64_t> zpos, bool blends = true, bool argb = true)
++    -> mga::PlaneDescription
++{
++    mga::PlaneDescription description;
++    description.id = id;
++    description.type = type;
++    description.zpos = zpos;
++    description.formats = {DRM_FORMAT_XRGB8888, DRM_FORMAT_YUYV};
++    if (argb)
++        description.formats.push_back(DRM_FORMAT_ARGB8888);
++    description.premultiplied_blend = blends;
++    return description;
++}
++
++/* As mediatek_drm_v1 reports them: the plane's number on the CRTC is its zpos,
++ * plane 0 is the primary one and the last one the cursor.
++ */
++auto mediatek_planes() -> std::vector<mga::PlaneDescription>
++{
++    return {
++        plane(40, DRM_PLANE_TYPE_PRIMARY, 0),
++        plane(43, DRM_PLANE_TYPE_OVERLAY, 3),
++        plane(41, DRM_PLANE_TYPE_OVERLAY, 1),
++        plane(42, DRM_PLANE_TYPE_OVERLAY, 2),
++        plane(54, DRM_PLANE_TYPE_CURSOR, 14),
++    };
++}
++}
++
++TEST(UnderlayLayout, content_moves_to_the_nearest_plane_above_a_primary_plane_at_the_bottom)
++{
++    auto const layout = mga::choose_underlay_layout(mediatek_planes(), 40);
++
++    ASSERT_TRUE(layout.has_value());
++    EXPECT_THAT(layout->below, Eq(40u));
++    EXPECT_THAT(layout->above, Eq(41u));
++}
++
++TEST(UnderlayLayout, content_stays_on_the_primary_plane_when_a_plane_is_below_it)
++{
++    std::vector<mga::PlaneDescription> const planes{
++        plane(41, DRM_PLANE_TYPE_OVERLAY, 0),
++        plane(42, DRM_PLANE_TYPE_OVERLAY, 1),
++        plane(40, DRM_PLANE_TYPE_PRIMARY, 2),
++        plane(43, DRM_PLANE_TYPE_OVERLAY, 3),
++    };
++
++    auto const layout = mga::choose_underlay_layout(planes, 40);
++
++    ASSERT_TRUE(layout.has_value());
++    EXPECT_THAT(layout->below, Eq(42u));
++    EXPECT_THAT(layout->above, Eq(40u));
++}
++
++TEST(UnderlayLayout, none_without_zpos)
++{
++    std::vector<mga::PlaneDescription> const planes{
++        plane(40, DRM_PLANE_TYPE_PRIMARY, std::nullopt),
++        plane(41, DRM_PLANE_TYPE_OVERLAY, std::nullopt),
++    };
++
++    EXPECT_FALSE(mga::choose_underlay_layout(planes, 40).has_value());
++}
++
++TEST(UnderlayLayout, none_with_the_primary_plane_alone)
++{
++    EXPECT_FALSE(mga::choose_underlay_layout({plane(40, DRM_PLANE_TYPE_PRIMARY, 0)}, 40).has_value());
++}
++
++TEST(UnderlayLayout, none_when_the_primary_plane_is_not_among_them)
++{
++    EXPECT_FALSE(mga::choose_underlay_layout(mediatek_planes(), 99).has_value());
++}
++
++TEST(UnderlayLayout, never_a_cursor_plane_or_another_primary_plane)
++{
++    std::vector<mga::PlaneDescription> const planes{
++        plane(40, DRM_PLANE_TYPE_PRIMARY, 0),
++        plane(50, DRM_PLANE_TYPE_PRIMARY, 1),
++        plane(54, DRM_PLANE_TYPE_CURSOR, 2),
++    };
++
++    EXPECT_FALSE(mga::choose_underlay_layout(planes, 40).has_value());
++}
++
++TEST(UnderlayLayout, the_plane_for_the_content_must_blend_premultiplied_argb)
++{
++    std::vector<mga::PlaneDescription> const planes{
++        plane(40, DRM_PLANE_TYPE_PRIMARY, 0),
++        plane(41, DRM_PLANE_TYPE_OVERLAY, 1, false, true),
++        plane(42, DRM_PLANE_TYPE_OVERLAY, 2, true, false),
++        plane(43, DRM_PLANE_TYPE_OVERLAY, 3, true, true),
++    };
++
++    auto const layout = mga::choose_underlay_layout(planes, 40);
++
++    ASSERT_TRUE(layout.has_value());
++    EXPECT_THAT(layout->below, Eq(40u));
++    EXPECT_THAT(layout->above, Eq(43u));
++}
++
++TEST(UnderlayLayout, a_primary_plane_that_cannot_blend_moves_its_content_up)
++{
++    std::vector<mga::PlaneDescription> const planes{
++        plane(41, DRM_PLANE_TYPE_OVERLAY, 0),
++        plane(40, DRM_PLANE_TYPE_PRIMARY, 1, false, true),
++        plane(42, DRM_PLANE_TYPE_OVERLAY, 2),
++    };
++
++    auto const layout = mga::choose_underlay_layout(planes, 40);
++
++    ASSERT_TRUE(layout.has_value());
++    EXPECT_THAT(layout->below, Eq(40u));
++    EXPECT_THAT(layout->above, Eq(42u));
++}
++
++TEST(UnderlayGeometry, a_buffer_of_the_size_it_has_on_screen_is_shown_whole)
++{
++    auto const geometry = mga::underlay_geometry({1280, 720}, {{-0 + 100, 200}, {1280, 720}}, {2000, 1200});
++
++    ASSERT_TRUE(geometry.has_value());
++    EXPECT_THAT(geometry->src_x, Eq(0u));
++    EXPECT_THAT(geometry->src_y, Eq(0u));
++    EXPECT_THAT(geometry->src_w, Eq(1280u << 16));
++    EXPECT_THAT(geometry->src_h, Eq(720u << 16));
++    EXPECT_THAT(geometry->crtc_x, Eq(100));
++    EXPECT_THAT(geometry->crtc_y, Eq(200));
++    EXPECT_THAT(geometry->crtc_w, Eq(1280u));
++    EXPECT_THAT(geometry->crtc_h, Eq(720u));
++    EXPECT_THAT(geometry->fb_id, Eq(0u));
++    EXPECT_THAT(geometry->in_fence_fd, Eq(-1));
++}
++
++TEST(UnderlayGeometry, the_part_off_the_output_is_cut_from_source_and_destination)
++{
++    // 100 columns off the left edge, 50 rows off the bottom
++    auto const geometry = mga::underlay_geometry({1280, 720}, {{-100, 530}, {1280, 720}}, {2000, 1200});
++
++    ASSERT_TRUE(geometry.has_value());
++    EXPECT_THAT(geometry->src_x, Eq(100u << 16));
++    EXPECT_THAT(geometry->src_y, Eq(0u));
++    EXPECT_THAT(geometry->src_w, Eq(1180u << 16));
++    EXPECT_THAT(geometry->src_h, Eq(670u << 16));
++    EXPECT_THAT(geometry->crtc_x, Eq(0));
++    EXPECT_THAT(geometry->crtc_y, Eq(530));
++    EXPECT_THAT(geometry->crtc_w, Eq(1180u));
++    EXPECT_THAT(geometry->crtc_h, Eq(670u));
++}
++
++TEST(UnderlayGeometry, a_scaled_buffer_is_cut_in_proportion)
++{
++    // Shown at half size, its left half off the output
++    auto const geometry = mga::underlay_geometry({1920, 1080}, {{-480, 0}, {960, 540}}, {2000, 1200});
++
++    ASSERT_TRUE(geometry.has_value());
++    EXPECT_THAT(geometry->src_x, Eq(960u << 16));
++    EXPECT_THAT(geometry->src_w, Eq(960u << 16));
++    EXPECT_THAT(geometry->src_h, Eq(1080u << 16));
++    EXPECT_THAT(geometry->crtc_x, Eq(0));
++    EXPECT_THAT(geometry->crtc_w, Eq(480u));
++    EXPECT_THAT(geometry->crtc_h, Eq(540u));
++}
++
++TEST(UnderlayGeometry, nothing_for_a_buffer_off_the_output)
++{
++    EXPECT_FALSE(mga::underlay_geometry({1280, 720}, {{2000, 0}, {1280, 720}}, {2000, 1200}).has_value());
++    EXPECT_FALSE(mga::underlay_geometry({1280, 720}, {{0, -720}, {1280, 720}}, {2000, 1200}).has_value());
++}
++
++TEST(UnderlayGeometry, nothing_for_an_empty_buffer_or_place)
++{
++    EXPECT_FALSE(mga::underlay_geometry({0, 720}, {{0, 0}, {1280, 720}}, {2000, 1200}).has_value());
++    EXPECT_FALSE(mga::underlay_geometry({1280, 720}, {{0, 0}, {0, 720}}, {2000, 1200}).has_value());
++}
