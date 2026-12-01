@@ -23,6 +23,8 @@
 4004_wayland-buffers-external-images-drawn-as-rgba.patch
 3003_input-method-v2-grab-keyboard-while-inactive.patch
 4005_wayland-buffers-external-images-sampled-directly.patch
+0002_input-basic-seat-scale-touchscreen-events.patch
+2013_gbm-kms-initial-framebuffer-covers-the-mode.patch
 4006_linux-dmabuf-protected-buffers.patch
 4007_atomic-kms-client-buffers-on-the-plane-below.patch
 4008_gbm-kms-rendering-argb-output-for-passthrough-sinks.patch

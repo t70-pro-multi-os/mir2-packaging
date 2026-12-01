@@ -1,0 +1,44 @@
+Description: gbm-kms: the framebuffer a display sink starts with covers the mode
+ A new display sink whose CRTC does not have the target mode (every time
+ an output is switched on again, and at start) clears the screen with a
+ CPU framebuffer of the sink's area. The area is in logical pixels: on a
+ scaled output (qtmir: 1.75 on a 2240x1400 panel, area 1280x800) the
+ framebuffer is smaller than the mode, drmModeSetCrtc fails with ENOSPC
+ ("Failed to set CRTC: No space left on device (28)"), the output forgets
+ its CRTC and the first frame's page flip fails too ("has no associated
+ CRTC to schedule page flips on") before a second mode set with that
+ frame brings the screen up. The framebuffer is now at least as large as
+ the outputs' modes, so the first mode set works.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+
+Index: mir/src/platforms/gbm-kms/server/kms/display_buffer.cpp
+===================================================================
+--- mir.orig/src/platforms/gbm-kms/server/kms/display_buffer.cpp
++++ mir/src/platforms/gbm-kms/server/kms/display_buffer.cpp
+@@ -79,12 +79,24 @@ mgg::DisplaySink::DisplaySink(
+     if (has_crtc_mismatch)
+     {
+         mir::log_info("Clearing screen due to differing encountered and target modes");
++        // The framebuffer goes to the outputs as it is, so it is as large as
++        // their modes. The area is in logical pixels: on a scaled output it
++        // is smaller than the mode, and the kernel refuses to set a mode
++        // with a framebuffer that does not cover it (ENOSPC).
++        auto initial_fb_size = area.size;
++        for (auto const& output : outputs)
++        {
++            auto const mode_size = output->size();
++            initial_fb_size = geom::Size{
++                std::max(initial_fb_size.width, mode_size.width),
++                std::max(initial_fb_size.height, mode_size.height)};
++        }
+         // TODO: Pull a supported format out of KMS rather than assuming XRGB8888
+         auto initial_fb = std::make_shared<graphics::CPUAddressableFB>(
+             std::move(drm_fd),
+             false,
+             DRMFormat{DRM_FORMAT_XRGB8888},
+-            area.size);
++            initial_fb_size);
+ 
+         auto mapping = initial_fb->map_writeable();
+         ::memset(mapping->data(), 24, mapping->len());
