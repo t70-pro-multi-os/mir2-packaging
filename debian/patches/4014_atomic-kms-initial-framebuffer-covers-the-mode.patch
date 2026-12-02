@@ -7,9 +7,6 @@ Description: atomic-kms: the framebuffer a display sink starts with covers the m
  mode, and set_crtc() asks for a plane source of the mode's size on it: the
  kernel refuses the commit (ENOSPC, "Failed to set CRTC"). The framebuffer is
  now at least as large as the output's mode.
- .
- Syntax-checked only (g++ 15 -std=c++23 -fsyntax-only on display_buffer.cpp
- with the whole series applied); not built into a package, not run.
 Author: lexia lim <limlexia@gmail.com>
 Forwarded: no
 
