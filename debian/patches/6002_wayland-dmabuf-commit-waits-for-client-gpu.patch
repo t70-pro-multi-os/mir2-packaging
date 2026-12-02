@@ -1,0 +1,968 @@
+Description: Wayland frontend: a dma-buf commit may wait for the client's GPU
+ A client that commits a dma-buf without explicit synchronisation
+ (linux-drm-syncobj) may commit before its GPU has finished drawing into
+ it; Mesa's Wayland EGL does. The kernel then makes every GPU job that
+ reads the buffer wait for the client's job, and with drivers that run a
+ queue's jobs in the order they were submitted and cannot preempt them
+ (panfrost on Mali Bifrost and Valhall) the compositor's frame - every
+ other window and the shell with it - waits behind the client's GPU work.
+ .
+ With MIR_WAYLAND_WAIT_FOR_CLIENT_GPU set, WlSurface::commit() holds such a
+ commit back while poll() says one of the buffer's dma-bufs still has a
+ write pending, and applies it once they are all readable, as it does for
+ an explicit acquire point; the surface shows its previous buffer meanwhile
+ and the commit's frame callbacks wait with it. The buffer is imported when
+ the client commits it, as without the wait, so a wl_buffer the client
+ destroys meanwhile is still shown.
+ .
+ A commit the client makes while an earlier one is held takes that one's
+ place if its buffer is still being written, as a commit takes the place of
+ one waiting for an acquire point: the held state is merged into it, the
+ held buffer is released unless the new commit keeps it, and the merged
+ commit waits within the time the held one had left. A held commit whose
+ buffer is ready by then, or that a commit with an acquire point follows,
+ is applied first. When the time limit runs out, the held commit is applied
+ as it is (logged with the surface and the client's process: the first ten
+ times, then every hundredth; each surface also logs its first held
+ commit). Surface state the client asks for after a held commit stays
+ pending for its next commit; role state (a window's geometry and
+ properties) and the order of subsurfaces asked for meanwhile take effect
+ with the held commit.
+ .
+ Synchronized subsurfaces keep their order with their parent: the commit
+ of a synchronized subsurface goes into its cache at once, a surface that
+ has synchronized subsurfaces is not held (its commit applies their
+ caches), and a synchronized subsurface that caches a commit first applies
+ its parent's held commit, which came before it.
+ .
+ "on" waits up to 100 ms, a number up to that many milliseconds (at most
+ 1000); "off", 0 or nothing applies commits at once, as Mir does. shm
+ buffers and commits with explicit synchronisation are not affected.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- a/src/server/frontend_wayland/CMakeLists.txt
++++ b/src/server/frontend_wayland/CMakeLists.txt
+@@ -26,6 +26,7 @@ set(
+                                 wl_surface_role.h
+   window_wl_surface_role.cpp    window_wl_surface_role.h
+   wl_surface.cpp                wl_surface.h
++  client_gpu_wait.cpp           client_gpu_wait.h
+   wl_seat.cpp                   wl_seat.h
+   keyboard_helper.cpp           keyboard_helper.h
+   wl_keyboard.cpp               wl_keyboard.h
+--- /dev/null
++++ b/src/server/frontend_wayland/client_gpu_wait.cpp
+@@ -0,0 +1,98 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "client_gpu_wait.h"
++
++#include <mir/log.h>
++
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++#include <poll.h>
++
++namespace mf = mir::frontend;
++
++auto mf::client_gpu_wait_limit_from(char const* value) -> ClientGpuWaitLimit
++{
++    if (!value || !*value || std::strcmp(value, "off") == 0)
++    {
++        return ClientGpuWaitLimit::zero();
++    }
++    if (std::strcmp(value, "on") == 0)
++    {
++        return default_client_gpu_wait_limit;
++    }
++
++    char* end = nullptr;
++    errno = 0;
++    auto const ms = std::strtol(value, &end, 10);
++    if (errno == 0 && end != value && *end == '\0' && ms >= 0 && ms <= max_client_gpu_wait_limit.count())
++    {
++        return ClientGpuWaitLimit{ms};
++    }
++
++    mir::log_warning(
++        "MIR_WAYLAND_WAIT_FOR_CLIENT_GPU=%s is none of off, on and a number of milliseconds up to %lld: "
++        "commits are not held back for the client's GPU",
++        value,
++        static_cast<long long>(max_client_gpu_wait_limit.count()));
++    return ClientGpuWaitLimit::zero();
++}
++
++auto mf::client_gpu_wait_limit() -> ClientGpuWaitLimit
++{
++    static auto const limit =
++        []
++        {
++            auto const result = client_gpu_wait_limit_from(std::getenv("MIR_WAYLAND_WAIT_FOR_CLIENT_GPU"));
++            if (result > ClientGpuWaitLimit::zero())
++            {
++                mir::log_info(
++                    "A client's dma-buf commit without explicit synchronisation waits up to %lld ms for the "
++                    "client's GPU (MIR_WAYLAND_WAIT_FOR_CLIENT_GPU)",
++                    static_cast<long long>(result.count()));
++            }
++            return result;
++        }();
++    return limit;
++}
++
++auto mf::first_dmabuf_being_written(std::span<int const> dmabufs) -> int
++{
++    for (auto const fd : dmabufs)
++    {
++        if (fd < 0)
++        {
++            continue;
++        }
++        pollfd pfd{fd, POLLIN, 0};
++        int result;
++        do
++        {
++            result = poll(&pfd, 1, 0);
++        }
++        while (result < 0 && errno == EINTR);
++
++        /* Readable: nothing writes it any more. An error or an fd that is
++         * no dma-buf (POLLERR, POLLNVAL) is nothing to wait for either.
++         */
++        if (result == 0)
++        {
++            return fd;
++        }
++    }
++    return -1;
++}
+--- /dev/null
++++ b/src/server/frontend_wayland/client_gpu_wait.h
+@@ -0,0 +1,66 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_FRONTEND_CLIENT_GPU_WAIT_H_
++#define MIR_FRONTEND_CLIENT_GPU_WAIT_H_
++
++#include <chrono>
++#include <span>
++
++namespace mir
++{
++namespace frontend
++{
++/**
++ * Holding a commit back until the client's GPU has written its buffer.
++ *
++ * A client that commits a dma-buf without explicit synchronisation
++ * (linux-drm-syncobj) may do so before its GPU has finished drawing into it;
++ * the kernel then makes every GPU job that reads the buffer wait for the
++ * client's job. With drivers that order a context's jobs by submission and
++ * cannot preempt (panfrost on Mali Bifrost/Valhall, for one), the
++ * compositor's whole frame - and with it every other window and the shell -
++ * waits behind the client's GPU work.
++ *
++ * With MIR_WAYLAND_WAIT_FOR_CLIENT_GPU set, such a commit is applied once
++ * poll() says the buffer's dma-bufs are readable (no write fence pending),
++ * as Mir does for an explicit acquire point; until then the surface keeps
++ * showing its previous buffer. A commit still waiting when the client
++ * commits again is merged into the newer commit, which waits in its place;
++ * one still waiting when the time limit runs out is applied as it is.
++ * Commits of synchronized subsurfaces, and of surfaces that have them, are
++ * applied as they come.
++ *
++ * "on" waits up to default_limit; a number waits up to that many
++ * milliseconds (1 to max_limit); "off", 0 or nothing does not wait.
++ */
++using ClientGpuWaitLimit = std::chrono::milliseconds;
++
++constexpr ClientGpuWaitLimit default_client_gpu_wait_limit{100};
++constexpr ClientGpuWaitLimit max_client_gpu_wait_limit{1000};
++
++/// The limit a value of MIR_WAYLAND_WAIT_FOR_CLIENT_GPU asks for; zero: no waiting
++auto client_gpu_wait_limit_from(char const* value) -> ClientGpuWaitLimit;
++
++/// The limit MIR_WAYLAND_WAIT_FOR_CLIENT_GPU asks for (read once); zero: no waiting
++auto client_gpu_wait_limit() -> ClientGpuWaitLimit;
++
++/// Of these dma-buf fds, the first that a write is still pending on (not readable); -1 if none
++auto first_dmabuf_being_written(std::span<int const> dmabufs) -> int;
++}
++}
++
++#endif /* MIR_FRONTEND_CLIENT_GPU_WAIT_H_ */
+--- a/src/server/frontend_wayland/wl_subcompositor.cpp
++++ b/src/server/frontend_wayland/wl_subcompositor.cpp
+@@ -231,6 +231,13 @@ void mf::WlSubsurface::refresh_surface_data_now()
+ 
+ void mf::WlSubsurface::commit(WlSurfaceState const& state)
+ {
++    /* The parent's next commit applies this cache: a commit of the parent
++     * that is still held back for the client's GPU came before this one and
++     * goes first.
++     */
++    if (synchronized() && parent)
++        parent.value().apply_held_commit();
++
+     if (!cached_state)
+         cached_state = WlSurfaceState();
+ 
+@@ -239,7 +246,7 @@ void mf::WlSubsurface::commit(WlSurfaceState const& state)
+     if (cached_state.value().buffer)
+     {
+         bool const currently_mapped = static_cast<bool>(surface->buffer_size());
+-        bool const pending_mapped = cached_state.value().buffer.value();
++        bool const pending_mapped = cached_state.value().buffer.value() || cached_state.value().imported_buffer;
+         if (currently_mapped != pending_mapped)
+         {
+             cached_state.value().invalidate_surface_data();
+--- a/src/server/frontend_wayland/wl_surface.cpp
++++ b/src/server/frontend_wayland/wl_surface.cpp
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include "wl_surface.h"
++#include "client_gpu_wait.h"
+ #include "output_manager.h"
+ #include "fractional_scale_v1.h"
+ #include <mir/wayland/weak.h>
+@@ -53,6 +54,10 @@
+ #include <limits>
+ #include <optional>
+ #include <wayland-server-core.h>
++#include <mir/graphics/dmabuf_buffer.h>
++#include <atomic>
++#include <fcntl.h>
++#include <unistd.h>
+ #include <wayland-server-protocol.h>
+ 
+ namespace mf = mir::frontend;
+@@ -67,6 +72,81 @@ struct mf::WlSurface::PendingBufferState
+     mf::SyncPoint release;
+ };
+ 
++struct mf::WlSurface::HeldCommit
++{
++    HeldCommit(WlSurfaceState state, std::vector<Fd> dmabufs, std::chrono::steady_clock::time_point since)
++        : state{std::move(state)},
++          dmabufs{std::move(dmabufs)},
++          since{since}
++    {
++    }
++
++    ~HeldCommit()
++    {
++        stop_waiting();
++    }
++
++    HeldCommit(HeldCommit const&) = delete;
++    auto operator=(HeldCommit const&) -> HeldCommit& = delete;
++
++    void stop_waiting()
++    {
++        if (ready_source)
++            wl_event_source_remove(ready_source);
++        if (timer)
++            wl_event_source_remove(timer);
++        ready_source = nullptr;
++        timer = nullptr;
++    }
++
++    auto fds() const -> std::vector<int>
++    {
++        return {dmabufs.begin(), dmabufs.end()};
++    }
++
++    /* The commit, its buffer imported already (state.imported_buffer) */
++    WlSurfaceState state;
++    /* The dma-bufs of that buffer, duplicated, for poll() */
++    std::vector<Fd> dmabufs;
++    /* When the first of the commits this one stands in for began to wait: the time limit counts from there */
++    std::chrono::steady_clock::time_point since;
++    wl_event_source* ready_source{nullptr};
++    wl_event_source* timer{nullptr};
++};
++
++namespace
++{
++/* Commits that ran out of time, for the log */
++std::atomic<int> client_gpu_wait_timeouts{0};
++
++auto pid_of(wl_client* client) -> pid_t
++{
++    pid_t pid{0};
++    wl_client_get_credentials(client, &pid, nullptr, nullptr);
++    return pid;
++}
++
++/* The dma-bufs of a wl_buffer of linux-dmabuf, duplicated; none for any other buffer */
++auto dmabufs_of(wl_resource* buffer) -> std::vector<mir::Fd>
++{
++    std::vector<mir::Fd> result;
++    auto const dmabuf = dynamic_cast<mir::graphics::DMABufBuffer*>(mw::Buffer::from(buffer));
++    if (!dmabuf)
++    {
++        return result;
++    }
++    for (auto const& plane : dmabuf->planes())
++    {
++        auto const duplicate = fcntl(plane.dma_buf, F_DUPFD_CLOEXEC, 0);
++        if (duplicate >= 0)
++        {
++            result.emplace_back(duplicate);
++        }
++    }
++    return result;
++}
++}
++
+ mf::WlSurfaceState::Callback::Callback(wl_resource* new_resource)
+     : mw::Callback{new_resource, Version<1>()}
+ {
+@@ -75,7 +155,10 @@ mf::WlSurfaceState::Callback::Callback(wl_resource* new_resource)
+ void mf::WlSurfaceState::update_from(WlSurfaceState const& source)
+ {
+     if (source.buffer)
++    {
+         buffer = source.buffer;
++        imported_buffer = source.imported_buffer;
++    }
+ 
+     if (source.scale)
+         scale = source.scale;
+@@ -380,6 +463,7 @@ void mf::WlSurface::attach(std::optional<wl_resource*> const& buffer, int32_t x,
+     }
+ 
+     pending.buffer = mw::make_weak(buffer ? ResourceLifetimeTracker::from(buffer.value()) : nullptr);
++    pending.imported_buffer.reset();
+ }
+ 
+ void mf::WlSurface::damage(int32_t x, int32_t y, int32_t width, int32_t height)
+@@ -432,6 +516,74 @@ void mf::WlSurface::set_input_region(std::optional<wl_resource*> const& region)
+     }
+ }
+ 
++auto mf::WlSurface::import_buffer(
++    mw::Weak<ResourceLifetimeTracker> const& weak_buffer,
++    std::optional<SyncPoint> const& release_fence) -> std::shared_ptr<graphics::Buffer>
++{
++    std::shared_ptr<graphics::Buffer> buffer;
++    std::function<void()> release_buffer;
++
++    if (release_fence)
++    {
++        release_buffer = [release = *release_fence]() mutable
++            {
++                release.signal();
++            };
++    }
++    else
++    {
++        release_buffer = [executor = wayland_executor, weak_buffer]()
++        {
++            executor->spawn([weak_buffer]()
++                {
++                    if (weak_buffer)
++                    {
++                        wl_resource_post_event(weak_buffer.value(), wayland::Buffer::Opcode::release);
++                    }
++                });
++        };
++    }
++
++    auto executor_send_frame_callbacks = [executor = wayland_executor, weak_self = mw::make_weak(this)]()
++        {
++            executor->spawn([weak_self]()
++                {
++                    if (weak_self)
++                    {
++                        auto& self = weak_self.value();
++                        self.send_frame_callbacks(self.frame_callbacks);
++                    }
++                });
++        };
++
++    if (auto const shm_buffer = ShmBuffer::from(weak_buffer.value()))
++    {
++        buffer = allocator->buffer_from_shm(
++            shm_buffer->data(),
++            std::move(executor_send_frame_callbacks),
++            std::move(release_buffer));
++        tracepoint(
++            mir_server_wayland,
++            sw_buffer_committed,
++            wl_resource_get_client(resource),
++            buffer->id().as_value());
++    }
++    else
++    {
++        buffer = allocator->buffer_from_resource(
++            weak_buffer.value(),
++            std::move(executor_send_frame_callbacks),
++            std::move(release_buffer));
++        tracepoint(
++            mir_server_wayland,
++            hw_buffer_committed,
++            wl_resource_get_client(resource),
++            buffer->id().as_value());
++    }
++
++    return buffer;
++}
++
+ void mf::WlSurface::commit(WlSurfaceState const& state)
+ {
+     if (state.offset)
+@@ -479,7 +631,13 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+ 
+         mw::Weak<ResourceLifetimeTracker> const& weak_buffer = state.buffer.value();
+ 
+-        if (!weak_buffer)
++        if (state.imported_buffer)
++        {
++            // Imported at the client's commit (a commit that waited for the client's GPU)
++            current_buffer = state.imported_buffer;
++            needs_buffer_submission = true;
++        }
++        else if (!weak_buffer)
+         {
+             // TODO: unmap surface, and unmap all subsurfaces
+             buffer_size_ = std::nullopt;
+@@ -487,66 +645,7 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+         }
+         else
+         {
+-            std::function<void()> release_buffer;
+-
+-            if (state.release_fence)
+-            {
+-                release_buffer = [release = *state.release_fence]() mutable
+-                    {
+-                        release.signal();
+-                    };
+-            }
+-            else
+-            {
+-                release_buffer = [executor = wayland_executor, weak_buffer]()
+-                {
+-                    executor->spawn([weak_buffer]()
+-                        {
+-                            if (weak_buffer)
+-                            {
+-                                wl_resource_post_event(weak_buffer.value(), wayland::Buffer::Opcode::release);
+-                            }
+-                        });
+-                };
+-            }
+-
+-            auto executor_send_frame_callbacks = [executor = wayland_executor, weak_self = mw::make_weak(this)]()
+-                {
+-                    executor->spawn([weak_self]()
+-                        {
+-                            if (weak_self)
+-                            {
+-                                auto& self = weak_self.value();
+-                                self.send_frame_callbacks(self.frame_callbacks);
+-                            }
+-                        });
+-                };
+-
+-            if (auto const shm_buffer = ShmBuffer::from(weak_buffer.value()))
+-            {
+-                current_buffer = allocator->buffer_from_shm(
+-                    shm_buffer->data(),
+-                    std::move(executor_send_frame_callbacks),
+-                    std::move(release_buffer));
+-                tracepoint(
+-                    mir_server_wayland,
+-                    sw_buffer_committed,
+-                    wl_resource_get_client(resource),
+-                    current_buffer->id().as_value());
+-            }
+-            else
+-            {
+-                current_buffer = allocator->buffer_from_resource(
+-                    weak_buffer.value(),
+-                    std::move(executor_send_frame_callbacks),
+-                    std::move(release_buffer));
+-                tracepoint(
+-                    mir_server_wayland,
+-                    hw_buffer_committed,
+-                    wl_resource_get_client(resource),
+-                    current_buffer->id().as_value());
+-            }
+-
++            current_buffer = import_buffer(weak_buffer, state.release_fence);
+             needs_buffer_submission = true;
+         }
+     }
+@@ -674,6 +773,26 @@ void mf::WlSurface::commit()
+         buffer_ready_source = nullptr;
+     }
+ 
++    /* A commit still held back for the client's GPU: applied first if its
++     * buffer is ready by now, or if this commit waits for an acquire point,
++     * so that commits are applied in order. Otherwise this commit takes its
++     * place, as it would take the place of one waiting for an acquire point:
++     * its state is merged into this one, and its buffer is released unless
++     * this commit keeps it.
++     */
++    std::unique_ptr<HeldCommit> superseded;
++    if (held_commit)
++    {
++        if (acquire_syncpoint || first_dmabuf_being_written(held_commit->fds()) < 0)
++        {
++            complete_held_commit();
++        }
++        else
++        {
++            superseded = supersede_held_commit();
++        }
++    }
++
+     if (acquire_syncpoint && release_syncpoint)
+     {
+         /* If we have an acquire syncpoint then we need to wait for the buffer to be ready
+@@ -738,10 +857,209 @@ void mf::WlSurface::commit()
+             handle_buffer_ready,
+             pending_context.get());
+     }
+-    else
++    else if (!hold_for_client_gpu(std::move(superseded)))
++    {
++        complete_commit(this);
++    }
++}
++
++void mf::WlSurface::apply_held_commit()
++{
++    complete_held_commit();
++}
++
++auto mf::WlSurface::may_hold_commit() const -> bool
++{
++    /* A synchronized subsurface's commit is cached for its parent's next
++     * commit, which applies the caches of its synchronized subsurfaces:
++     * holding either back would apply a child's state with another commit of
++     * the parent than the one the client made after it. Such commits are
++     * applied as they come.
++     */
++    if (synchronized())
++    {
++        return false;
++    }
++    return std::none_of(
++        children.begin(),
++        children.end(),
++        [](WlSubsurface const* child) { return child->synchronized(); });
++}
++
++auto mf::WlSurface::hold_for_client_gpu(std::unique_ptr<HeldCommit> superseded) -> bool
++{
++    auto const limit = client_gpu_wait_limit();
++    if (limit <= ClientGpuWaitLimit::zero() || !pending.buffer || !may_hold_commit())
++    {
++        return false;
++    }
++
++    /* The buffer of the commit this one took the place of, kept: its dma-bufs
++     * are known already. A new buffer: those of its wl_buffer.
++     */
++    std::vector<Fd> dmabufs;
++    if (pending.imported_buffer)
++    {
++        if (superseded)
++        {
++            dmabufs = std::move(superseded->dmabufs);
++        }
++    }
++    else if (pending.buffer.value())
++    {
++        dmabufs = dmabufs_of(pending.buffer.value().value());
++    }
++    std::vector<int> const fds{dmabufs.begin(), dmabufs.end()};
++    auto const being_written = first_dmabuf_being_written(fds);
++    if (being_written < 0)
++    {
++        return false;
++    }
++
++    /* Imported now, as without the wait: the client may destroy the wl_buffer
++     * before the commit is applied, which leaves what it shows as it is.
++     */
++    if (!pending.imported_buffer)
++    {
++        pending.imported_buffer = import_buffer(pending.buffer.value(), pending.release_fence);
++    }
++
++    auto const now = std::chrono::steady_clock::now();
++    auto const since = superseded ? superseded->since : now;
++    held_commit = std::make_unique<HeldCommit>(std::move(pending), std::move(dmabufs), since);
++    pending = WlSurfaceState();
++
++    if (!logged_held_commit)
++    {
++        logged_held_commit = true;
++        mir::log_info(
++            "wl_surface@%u of client pid %d: a commit waits for the client's GPU (logged once per surface)",
++            wl_resource_get_id(resource),
++            static_cast<int>(pid_of(wl_resource_get_client(resource))));
++    }
++
++    auto const event_loop = wl_display_get_event_loop(wl_client_get_display(wl_resource_get_client(resource)));
++    held_commit->ready_source =
++        wl_event_loop_add_fd(event_loop, being_written, WL_EVENT_READABLE, &WlSurface::on_client_gpu_done, this);
++    held_commit->timer = wl_event_loop_add_timer(event_loop, &WlSurface::on_client_gpu_timeout, this);
++    if (!held_commit->ready_source || !held_commit->timer)
++    {
++        // Nothing would wake us: applied now, as without the switch
++        complete_held_commit();
++        return true;
++    }
++    auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(limit - (now - since));
++    wl_event_source_timer_update(held_commit->timer, static_cast<int>(std::max<long long>(left.count(), 1)));
++    return true;
++}
++
++auto mf::WlSurface::supersede_held_commit() -> std::unique_ptr<HeldCommit>
++{
++    auto held = std::move(held_commit);
++    held->stop_waiting();
++
++    /* As a subsurface's cache takes a newer commit; update_from() leaves out
++     * the opaque region and the surface specification, which are merged here.
++     */
++    auto merged = std::move(held->state);
++    held->state = WlSurfaceState();
++    merged.update_from(pending);
++    if (pending.opaque_region)
++    {
++        merged.opaque_region = pending.opaque_region;
++    }
++    merged.surface_spec.update_from(pending.surface_spec);
++    pending = std::move(merged);
++    return held;
++}
++
++int mf::WlSurface::on_client_gpu_done(int /*fd*/, uint32_t /*mask*/, void* data)
++{
++    /* Dispatched from the Wayland event loop: either the surface and its
++     * held commit are there, or the source is gone with them.
++     */
++    auto const surf = static_cast<WlSurface*>(data);
++    auto& held = *surf->held_commit;
++    auto const next = first_dmabuf_being_written(held.fds());
++    if (next >= 0)
++    {
++        // Another plane is still being written: that one is waited for next
++        wl_event_source_remove(held.ready_source);
++        held.ready_source = wl_event_loop_add_fd(
++            wl_display_get_event_loop(wl_client_get_display(wl_resource_get_client(surf->resource))),
++            next,
++            WL_EVENT_READABLE,
++            &WlSurface::on_client_gpu_done,
++            surf);
++        if (held.ready_source)
++        {
++            return 0;
++        }
++    }
++    surf->complete_held_commit_for_event_loop();
++    return 0;
++}
++
++int mf::WlSurface::on_client_gpu_timeout(void* data)
++{
++    auto const surf = static_cast<WlSurface*>(data);
++    auto const count = ++client_gpu_wait_timeouts;
++    if (count <= 10 || count % 100 == 0)
++    {
++        auto const waited = std::chrono::steady_clock::now() - surf->held_commit->since;
++        mir::log_info(
++            "A buffer of wl_surface@%u of client pid %d was still being drawn %lld ms after its commit: shown anyway "
++            "(%d times so far)",
++            wl_resource_get_id(surf->resource),
++            static_cast<int>(pid_of(wl_resource_get_client(surf->resource))),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()),
++            count);
++    }
++    surf->complete_held_commit_for_event_loop();
++    return 0;
++}
++
++void mf::WlSurface::complete_held_commit_for_event_loop()
++{
++    try
++    {
++        complete_held_commit();
++    }
++    catch (wayland::ProtocolError const& err)
++    {
++        wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++    }
++    catch (...)
++    {
++        wayland::internal_error_processing_request(client->raw_client(), "Surface::commit()");
++    }
++}
++
++void mf::WlSurface::complete_held_commit()
++{
++    auto const held = std::move(held_commit);
++    if (!held)
++    {
++        return;
++    }
++
++    /* The surface state the client has asked for since the held commit
++     * stays pending for its next commit. Role state (such as a window's
++     * geometry) and the order of subsurfaces asked for meanwhile are not
++     * part of it: they take effect with the held commit.
++     */
++    auto newer = std::move(pending);
++    pending = std::move(held->state);
++    try
+     {
+         complete_commit(this);
+     }
++    catch (...)
++    {
++        pending = std::move(newer);
++        throw;
++    }
++    pending = std::move(newer);
+ }
+ 
+ void mf::WlSurface::complete_commit(WlSurface* surf)
+--- a/src/server/frontend_wayland/wl_surface.h
++++ b/src/server/frontend_wayland/wl_surface.h
+@@ -85,6 +85,12 @@ struct WlSurfaceState
+     // nullopt: the current state should not be changed
+     // null Weak: the current buffer, if any, should be cleared
+     std::optional<wayland::Weak<ResourceLifetimeTracker>> buffer;
++    /* For a commit that is applied after the request (see WlSurface::HeldCommit):
++     * buffer, imported when the client committed it. It is shown even if the
++     * client destroys the wl_buffer meanwhile, as it would have been without
++     * the delay. Goes with buffer: update_from() takes both or neither.
++     */
++    std::shared_ptr<graphics::Buffer> imported_buffer;
+ 
+     shell::SurfaceSpecification surface_spec;
+     std::optional<float> scale;
+@@ -158,6 +164,14 @@ public:
+                                std::vector<mir::geometry::Rectangle>& input_shape_accumulator,
+                                geometry::Displacement const& parent_offset) const;
+     void commit(WlSurfaceState const& state);
++    /**
++     * Applies a commit held back for the client's GPU now, ready or not.
++     *
++     * A synchronized subsurface calls this on its parent before it caches a
++     * commit: the parent's next commit applies that cache, and a commit of
++     * the parent made before the child's must not take it.
++     */
++    void apply_held_commit();
+     auto confine_pointer_state() const -> MirPointerConfinementState;
+ 
+     void set_fractional_scale(FractionalScaleV1* fractional_scale);
+@@ -220,6 +234,39 @@ private:
+     std::unique_ptr<PendingBufferState> pending_context;
+     struct wl_event_source* buffer_ready_source{nullptr};
+ 
++    /* A commit held back while the client's GPU still writes its dma-buf
++     * (no explicit synchronisation; see client_gpu_wait.h)
++     */
++    struct HeldCommit;
++    std::unique_ptr<HeldCommit> held_commit;
++    /* Whether this surface has logged its first held commit */
++    bool logged_held_commit{false};
++    /**
++     * Holds the pending state back if its buffer is a dma-buf being written;
++     * whether it did. A commit that takes the place of an unready held one
++     * comes with that one's dma-bufs (for a state that keeps its buffer) and
++     * time limit.
++     */
++    auto hold_for_client_gpu(std::unique_ptr<HeldCommit> superseded) -> bool;
++    /// Whether a commit of this surface may wait for the client's GPU
++    auto may_hold_commit() const -> bool;
++    /// Applies the held commit, ready or not
++    void complete_held_commit();
++    /**
++     * The held commit, still being drawn, merged into the pending state that
++     * replaces it (as a commit with an unsignalled acquire point is): its
++     * buffer is released unless the pending state keeps it. Returns it,
++     * emptied of its state, for hold_for_client_gpu().
++     */
++    auto supersede_held_commit() -> std::unique_ptr<HeldCommit>;
++    static int on_client_gpu_done(int fd, uint32_t mask, void* data);
++    static int on_client_gpu_timeout(void* data);
++    /// complete_held_commit() from the event loop: errors go to the client
++    void complete_held_commit_for_event_loop();
++    /// The buffer a commit attaches, imported, with the callbacks that release it and send its frame events
++    auto import_buffer(wayland::Weak<ResourceLifetimeTracker> const& buffer, std::optional<SyncPoint> const& release_fence)
++        -> std::shared_ptr<graphics::Buffer>;
++
+     static void complete_commit(WlSurface* surf);
+ 
+     WlSurfaceState pending;
+--- a/tests/unit-tests/frontend_wayland/CMakeLists.txt
++++ b/tests/unit-tests/frontend_wayland/CMakeLists.txt
+@@ -8,6 +8,7 @@ list(
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_output_manager.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_keyboard_state_tracker.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_recent_tokens.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_client_gpu_wait.cpp
+ )
+ 
+ set(UNIT_TEST_SOURCES ${UNIT_TEST_SOURCES} PARENT_SCOPE)
+--- /dev/null
++++ b/tests/unit-tests/frontend_wayland/test_client_gpu_wait.cpp
+@@ -0,0 +1,119 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/server/frontend_wayland/client_gpu_wait.h"
++#include <mir/fd.h>
++
++#include <array>
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <gtest/gtest.h>
++
++namespace mf = mir::frontend;
++using namespace std::chrono_literals;
++
++namespace
++{
++/* poll() sees a pipe's read end as a dma-buf with a write pending until something is written */
++struct Written
++{
++    Written()
++    {
++        int fds[2];
++        if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0)
++            abort();
++        buffer = mir::Fd{fds[0]};
++        writer = mir::Fd{fds[1]};
++    }
++
++    void done()
++    {
++        if (write(writer, "", 1) != 1)
++            abort();
++    }
++
++    mir::Fd buffer;
++    mir::Fd writer;
++};
++}
++
++TEST(ClientGpuWait, the_switch_is_off_unless_set)
++{
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from(nullptr));
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from(""));
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from("off"));
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from("0"));
++}
++
++TEST(ClientGpuWait, on_waits_up_to_the_default_limit)
++{
++    EXPECT_EQ(mf::default_client_gpu_wait_limit, mf::client_gpu_wait_limit_from("on"));
++}
++
++TEST(ClientGpuWait, a_number_is_the_limit_in_milliseconds)
++{
++    EXPECT_EQ(50ms, mf::client_gpu_wait_limit_from("50"));
++    EXPECT_EQ(mf::max_client_gpu_wait_limit, mf::client_gpu_wait_limit_from("1000"));
++}
++
++TEST(ClientGpuWait, anything_else_is_off)
++{
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from("yes"));
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from("50ms"));
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from("-5"));
++    EXPECT_EQ(0ms, mf::client_gpu_wait_limit_from("1001"));
++}
++
++TEST(ClientGpuWait, a_buffer_being_written_is_found)
++{
++    Written buffer;
++    std::array<int const, 1> const fds{buffer.buffer};
++    EXPECT_EQ(static_cast<int>(buffer.buffer), mf::first_dmabuf_being_written(fds));
++}
++
++TEST(ClientGpuWait, a_written_buffer_is_ready)
++{
++    Written buffer;
++    buffer.done();
++    std::array<int const, 1> const fds{buffer.buffer};
++    EXPECT_EQ(-1, mf::first_dmabuf_being_written(fds));
++}
++
++TEST(ClientGpuWait, of_several_planes_the_first_being_written_is_found)
++{
++    Written first, second, third;
++    first.done();
++    std::array<int const, 3> const fds{first.buffer, second.buffer, third.buffer};
++    EXPECT_EQ(static_cast<int>(second.buffer), mf::first_dmabuf_being_written(fds));
++
++    second.done();
++    EXPECT_EQ(static_cast<int>(third.buffer), mf::first_dmabuf_being_written(fds));
++
++    third.done();
++    EXPECT_EQ(-1, mf::first_dmabuf_being_written(fds));
++}
++
++TEST(ClientGpuWait, an_fd_that_is_not_open_is_nothing_to_wait_for)
++{
++    int closed_fd;
++    {
++        Written buffer;
++        closed_fd = buffer.buffer;
++    }
++    std::array<int const, 2> const fds{-1, closed_fd};
++    EXPECT_EQ(-1, mf::first_dmabuf_being_written(fds));
++}
