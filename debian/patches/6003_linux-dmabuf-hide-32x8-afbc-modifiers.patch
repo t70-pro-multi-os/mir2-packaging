@@ -1,0 +1,253 @@
+Description: linux-dmabuf: the 32x8 AFBC modifiers may be left out of what is advertised
+ A client's driver allocates with the first of its own preferred modifiers
+ that the compositor advertises. Mesa's panfrost prefers AFBC with 32x8
+ superblocks, but Mali GPUs of the Bifrost and Valhall generations render in
+ 16x16 tiles: a 32 pixel wide superblock straddles two tiles, so the GPU
+ cannot skip writing tiles that its CRC finds unchanged (transaction
+ elimination), and a partial update reads back whole superblocks. With
+ the 32x8 layouts not advertised, such a client allocates AFBC with 16x16
+ superblocks and keeps both; GL and Vulkan clients alike, with the
+ distribution's Mesa as it is.
+ .
+ MIR_DMABUF_HIDE_WIDE_AFBC=1 (or "on") leaves the Arm AFBC modifiers with
+ 32x8 superblocks (32x8, and 32x8 with 64x4 chroma) out of the modifier
+ events (version 3) and the feedback format table (version 4 and later).
+ Buffers in those layouts are still imported: what EGL takes is unchanged.
+ Unset, "0" or "off" advertises everything, as Mir does.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- a/src/platform/graphics/CMakeLists.txt
++++ b/src/platform/graphics/CMakeLists.txt
+@@ -66,6 +66,7 @@ add_library(mirplatformgraphicscommon OBJECT
+   ${PROJECT_SOURCE_DIR}/include/platform/mir/graphics/egl_logger.h
+   ${PROJECT_SOURCE_DIR}/include/platform/mir/graphics/linux_dmabuf.h
+   linux_dmabuf.cpp
++  advertised_modifiers.h
+   ${DRM_FORMATS_FILE}
+   ${DRM_FORMATS_BIG_ENDIAN_FILE}
+   drm_formats.cpp
+--- /dev/null
++++ b/src/platform/graphics/advertised_modifiers.h
+@@ -0,0 +1,69 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_GRAPHICS_ADVERTISED_MODIFIERS_H_
++#define MIR_GRAPHICS_ADVERTISED_MODIFIERS_H_
++
++#include <cstdint>
++#include <cstring>
++#include <drm_fourcc.h>
++
++namespace mir
++{
++namespace graphics
++{
++/**
++ * Which of the modifiers EGL imports linux-dmabuf offers to clients.
++ *
++ * A client's driver picks the first of its own preferred modifiers that the
++ * compositor offers. Mesa's panfrost prefers AFBC with 32x8 superblocks,
++ * but a Mali GPU of the Bifrost and Valhall generations renders in 16x16
++ * tiles: a 32 pixel wide superblock straddles two tiles, which rules out
++ * transaction elimination (tiles found unchanged by their CRC are not
++ * written) and makes a partial update read back whole superblocks. Not
++ * offering the 32x8 layouts makes such a client allocate 16x16 AFBC, which
++ * keeps both, and the compositor still imports any layout it is given.
++ *
++ * MIR_DMABUF_HIDE_WIDE_AFBC=1 (or "on") leaves the 32x8 AFBC modifiers
++ * (32x8 alone, and 32x8 luma with 64x4 chroma) out of what linux-dmabuf
++ * advertises; unset, "0" or "off" advertises everything EGL imports.
++ */
++
++/// An Arm AFBC modifier whose (luma) superblocks are 32x8 pixels
++constexpr auto is_wide_block_afbc(uint64_t modifier) -> bool
++{
++    if (fourcc_mod_get_vendor(modifier) != DRM_FORMAT_MOD_VENDOR_ARM)
++    {
++        return false;
++    }
++    // The type field of an Arm modifier (DRM_FORMAT_MOD_ARM_CODE)
++    if (((modifier >> 52) & 0xf) != DRM_FORMAT_MOD_ARM_TYPE_AFBC)
++    {
++        return false;
++    }
++    auto const block_size = modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_MASK;
++    return block_size == AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 || block_size == AFBC_FORMAT_MOD_BLOCK_SIZE_32x8_64x4;
++}
++
++/// Whether a value of MIR_DMABUF_HIDE_WIDE_AFBC asks to leave the 32x8 AFBC modifiers out
++inline auto hide_wide_block_afbc_from(char const* value) -> bool
++{
++    return value && (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0);
++}
++}
++}
++
++#endif /* MIR_GRAPHICS_ADVERTISED_MODIFIERS_H_ */
+--- a/src/platform/graphics/linux_dmabuf.cpp
++++ b/src/platform/graphics/linux_dmabuf.cpp
+@@ -55,6 +55,8 @@
+ #include <utility>
+ #include <algorithm>
+ #include <drm_fourcc.h>
++#include <cstdlib>
++#include "advertised_modifiers.h"
+ #include <wayland-server.h>
+ 
+ #include <mir/graphics/client_buffer_passthrough.h>
+@@ -77,6 +79,26 @@ namespace
+ }
+ 
+ 
++namespace
++{
++/* Whether linux-dmabuf offers clients a modifier EGL imports (see advertised_modifiers.h) */
++auto advertised(uint64_t modifier) -> bool
++{
++    static bool const hide_wide_block_afbc =
++        []
++        {
++            auto const hide = mg::hide_wide_block_afbc_from(std::getenv("MIR_DMABUF_HIDE_WIDE_AFBC"));
++            if (hide)
++            {
++                mir::log_info(
++                    "linux-dmabuf: AFBC with 32x8 superblocks is not advertised to clients (MIR_DMABUF_HIDE_WIDE_AFBC)");
++            }
++            return hide;
++        }();
++    return !(hide_wide_block_afbc && mg::is_wide_block_afbc(modifier));
++}
++}
++
+ class mg::DmaBufFormatDescriptors
+ {
+ public:
+@@ -947,7 +969,11 @@ public:
+         size_t format_table_length = 0;
+         for (auto i = 0u; i < formats.num_formats(); ++i)
+         {
+-            format_table_length += formats[i].modifiers.size();
++            for (auto const modifier : formats[i].modifiers)
++            {
++                if (advertised(modifier))
++                    ++format_table_length;
++            }
+         }
+         mir::AnonymousShmFile shm_buffer{format_table_length * sizeof(Format)};
+         Format *data = static_cast<Format*>(shm_buffer.base_ptr());
+@@ -957,6 +983,8 @@ public:
+             auto format = formats[i];
+             for (auto j = 0u; j < format.modifiers.size(); ++j)
+             {
++                if (!advertised(format.modifiers[j]))
++                    continue;
+                 data[k].format = format.format;
+                 data[k].padding = 0;
+                 data[k].modifier = format.modifiers[j];
+@@ -1668,6 +1696,8 @@ private:
+             for (auto j = 0u; j < modifiers.size(); ++j)
+             {
+                 auto const modifier = modifiers[j];
++                if (!advertised(modifier))
++                    continue;
+                 send_modifier_event_if_supported(
+                     format,
+                     modifier >> 32,
+--- a/tests/unit-tests/graphics/CMakeLists.txt
++++ b/tests/unit-tests/graphics/CMakeLists.txt
+@@ -14,6 +14,7 @@ list(APPEND UNIT_TEST_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/test_multiplexing_display.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/test_multiplexing_cursor.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/test_transformation.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/test_advertised_modifiers.cpp
+ )
+ 
+ list(APPEND UMOCK_UNIT_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_platform_prober.cpp)
+--- /dev/null
++++ b/tests/unit-tests/graphics/test_advertised_modifiers.cpp
+@@ -0,0 +1,70 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/platform/graphics/advertised_modifiers.h"
++
++#include <gtest/gtest.h>
++
++namespace mg = mir::graphics;
++
++TEST(AdvertisedModifiers, afbc_with_32x8_superblocks_is_wide)
++{
++    // The three Mesa's panfrost prefers first
++    EXPECT_TRUE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | AFBC_FORMAT_MOD_SPARSE)));
++    EXPECT_TRUE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_SPLIT)));
++    EXPECT_TRUE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(
++            AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 | AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_SPLIT | AFBC_FORMAT_MOD_YTR)));
++    EXPECT_TRUE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8_64x4 | AFBC_FORMAT_MOD_SPARSE)));
++}
++
++TEST(AdvertisedModifiers, afbc_with_16x16_superblocks_is_not_wide)
++{
++    EXPECT_FALSE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(
++            AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_SC |
++            AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_YTR)));
++    EXPECT_FALSE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE)));
++    EXPECT_FALSE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_SPLIT)));
++    EXPECT_FALSE(mg::is_wide_block_afbc(
++        DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_64x4 | AFBC_FORMAT_MOD_SPARSE)));
++}
++
++TEST(AdvertisedModifiers, other_layouts_are_not_wide_afbc)
++{
++    EXPECT_FALSE(mg::is_wide_block_afbc(DRM_FORMAT_MOD_LINEAR));
++    EXPECT_FALSE(mg::is_wide_block_afbc(DRM_FORMAT_MOD_INVALID));
++    EXPECT_FALSE(mg::is_wide_block_afbc(DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED));
++    // Arm's AFRC: another type, whose low bits are no AFBC superblock size
++    EXPECT_FALSE(mg::is_wide_block_afbc(DRM_FORMAT_MOD_ARM_CODE(DRM_FORMAT_MOD_ARM_TYPE_AFRC, 2)));
++    // Another vendor with the same low bits
++    EXPECT_FALSE(mg::is_wide_block_afbc(fourcc_mod_code(MTK, 2)));
++}
++
++TEST(AdvertisedModifiers, the_switch_hides_only_when_set_on)
++{
++    EXPECT_FALSE(mg::hide_wide_block_afbc_from(nullptr));
++    EXPECT_FALSE(mg::hide_wide_block_afbc_from(""));
++    EXPECT_FALSE(mg::hide_wide_block_afbc_from("0"));
++    EXPECT_FALSE(mg::hide_wide_block_afbc_from("off"));
++    EXPECT_TRUE(mg::hide_wide_block_afbc_from("1"));
++    EXPECT_TRUE(mg::hide_wide_block_afbc_from("on"));
++}
