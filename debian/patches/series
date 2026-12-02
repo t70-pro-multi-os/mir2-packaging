@@ -32,3 +32,4 @@
 4012_client-buffer-passthrough-placement.patch
 4013_atomic-kms-passed-buffers-placed-converted-colour.patch
 4014_atomic-kms-initial-framebuffer-covers-the-mode.patch
+4015_atomic-kms-content-format-per-output.patch
