@@ -1,0 +1,1001 @@
+Description: gbm-kms: the wait for a page flip may follow how long frames take
+ With one output and a composited frame, DisplaySink::post() schedules the
+ flip and waits for it before it returns, so the renderer's next frame
+ starts at the vertical blank. Its whole chain - the renderer's CPU work,
+ the GPU, and scheduling the flip, which some drivers do only once the
+ frame's GPU work is done (mediatek-drm waits for the fence in the ioctl) -
+ then has one frame period to catch the next blank. A chain a little longer
+ than a period is shown a period late every time: 60 frames per second
+ become 30, where leaving the wait to the start of the next post() lets the
+ next frame be made while the flip is pending, at about 1000/chain frames
+ per second, for one more frame of latency.
+ .
+ MIR_GBM_KMS_DEFER_FLIP_WAIT chooses:
+  - off (or unset): post() waits for its flip, as Mir does;
+  - always: post() leaves every wait to the next post();
+  - measured: post() leaves the wait while frames take longer than a period
+    less an eighth (14.6 ms at 60 Hz), and waits again once 60 frames in a
+    row have taken less than a period less a quarter (12.5 ms at 60 Hz).
+ .
+ A frame's time runs from the renderer's start of it to its flip being
+ scheduled, less what its post() waited for the flip before it. The gbm-kms
+ output surface notes the start - its first make_current() after a
+ commit() - in the framebuffer it returns. The time a renderer has nothing
+ to draw lies before that start, so frames that come seldom but are made
+ quickly (a video of 24 or 30 frames per second, a client animating
+ slowly) count as quick. A framebuffer that does not know its start (a
+ client's buffer shown directly, a surface from elsewhere) changes nothing,
+ and neither does a frame longer than four periods (a stall, not a frame
+ rate). A rule by when a flip is scheduled within the period does not
+ work: a frame that follows a late one is scheduled just after the blank it
+ missed and looks early, so such a rule waits again every other frame (18
+ ms chains give 40 frames per second instead of 55).
+ .
+ Never more than one flip is pending: the next post() waits for it before
+ it schedules another, and wait_for_page_flip() still waits for it for
+ whoever needs the output idle. Changes of the measured mode are logged
+ (the first ten, then every hundredth). In clone mode and for bypass frames
+ post() waits as without the switch.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- a/src/platforms/gbm-kms/server/buffer_allocator.cpp
++++ b/src/platforms/gbm-kms/server/buffer_allocator.cpp
+@@ -36,6 +36,7 @@
+ #include <mir/renderer/gl/gl_surface.h>
+ #include <mir/graphics/display_sink.h>
+ #include "kms/egl_helper.h"
++#include "kms/flip_wait.h"
+ #include <mir/graphics/drm_formats.h>
+ #include <mir/graphics/egl_error.h>
+ #include <mir/graphics/cpu_copy_output_surface.h>
+@@ -50,9 +51,11 @@
+ #include <GLES2/gl2.h>
+ #include <GLES2/gl2ext.h>
+ 
++#include <chrono>
+ #include <memory>
+ #include <optional>
+ #include <stdexcept>
++#include <utility>
+ #include <fcntl.h>
+ #include <xf86drm.h>
+ #include <drm_fourcc.h>
+@@ -279,6 +282,11 @@ public:
+         {
+             BOOST_THROW_EXCEPTION(mg::egl_error("Failed to make EGL context current"));
+         }
++        // The first since the last commit(): the renderer begins a frame
++        if (!frame_started)
++        {
++            frame_started = std::chrono::steady_clock::now();
++        }
+     }
+ 
+     void release_current() override
+@@ -291,11 +299,17 @@ public:
+ 
+     auto commit() -> std::unique_ptr<mg::Framebuffer> override
+     {
++        auto const started = std::exchange(frame_started, std::nullopt);
+         if (eglSwapBuffers(dpy, egl_surf) != EGL_TRUE)
+         {
+             BOOST_THROW_EXCEPTION(mg::egl_error("eglSwapBuffers failed"));
+         }
+-        return surface->claim_framebuffer();
++        auto framebuffer = surface->claim_framebuffer();
++        if (auto const frame = dynamic_cast<mgg::StartedFrame*>(framebuffer.get()); frame && started)
++        {
++            frame->set_started(*started);
++        }
++        return framebuffer;
+     }
+ 
+     auto size() const -> geom::Size override
+@@ -481,6 +495,8 @@ private:
+     EGLDisplay const dpy;
+     EGLContext const ctx;
+     std::shared_ptr<mgg::GbmQuirks> const quirks;
++    /* When the renderer began the frame it draws now (see StartedFrame) */
++    std::optional<std::chrono::steady_clock::time_point> frame_started;
+ };
+ }
+ 
+--- a/src/platforms/gbm-kms/server/gbm_display_allocator.cpp
++++ b/src/platforms/gbm-kms/server/gbm_display_allocator.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "gbm_display_allocator.h"
+ #include <mir/graphics/kms_framebuffer.h>
++#include "kms/flip_wait.h"
+ 
+ #include <drm_fourcc.h>
+ #include <xf86drmMode.h>
+@@ -48,7 +49,7 @@ namespace
+ {
+ using LockedFrontBuffer = std::unique_ptr<gbm_bo, std::function<void(gbm_bo*)>>;
+ 
+-class GBMBoFramebuffer : public mg::FBHandle
++class GBMBoFramebuffer : public mg::FBHandle, public mgg::StartedFrame
+ {
+ public:
+     static auto framebuffer_for_frontbuffer(mir::Fd const& drm_fd, LockedFrontBuffer bo) -> std::unique_ptr<GBMBoFramebuffer>
+@@ -108,9 +109,20 @@ public:
+           fb_id{std::move(fb)}
+     {
+     }
++
++    void set_started(std::chrono::steady_clock::time_point at) override
++    {
++        started_at = at;
++    }
++
++    auto started() const -> std::optional<std::chrono::steady_clock::time_point> override
++    {
++        return started_at;
++    }
+ private:
+     LockedFrontBuffer const bo;
+     std::shared_ptr<uint32_t const> const fb_id;
++    std::optional<std::chrono::steady_clock::time_point> started_at;
+ };
+ 
+ namespace
+--- a/src/platforms/gbm-kms/server/kms/CMakeLists.txt
++++ b/src/platforms/gbm-kms/server/kms/CMakeLists.txt
+@@ -23,6 +23,8 @@ add_library(
+   cursor.cpp
+   display.cpp
+   display_buffer.cpp
++  flip_wait.h
++  flip_wait.cpp
+   page_flipper.h
+   kms_page_flipper.cpp
+   platform.cpp
+--- a/src/platforms/gbm-kms/server/kms/display_buffer.cpp
++++ b/src/platforms/gbm-kms/server/kms/display_buffer.cpp
+@@ -55,17 +55,33 @@ mgg::DisplaySink::DisplaySink(
+     std::shared_ptr<DisplayReport> const& listener,
+     std::vector<std::shared_ptr<KMSOutput>> const& outputs,
+     geom::Rectangle const& area,
+-    glm::mat2 const& transformation)
++    glm::mat2 const& transformation,
++    std::shared_ptr<mir::time::Clock const> clock)
+     : gbm{std::move(gbm)},
+       listener(listener),
+       outputs(outputs),
+       area(area),
+       transform{transformation},
+       needs_set_crtc{false},
+-      page_flips_pending{false}
++      page_flips_pending{false},
++      flip_wait{FlipWait::mode_from_environment()},
++      clock{std::move(clock)}
+ {
+     listener->report_successful_setup_of_native_resources();
+ 
++    switch (flip_wait.mode())
++    {
++    case FlipWait::Mode::at_once:
++        break;
++    case FlipWait::Mode::deferred:
++        mir::log_info("Page flips: post() leaves the wait for its flip to the next post() (MIR_GBM_KMS_DEFER_FLIP_WAIT=always)");
++        break;
++    case FlipWait::Mode::measured:
++        mir::log_info("Page flips: post() leaves the wait for its flip to the next post() while frames take most of a period "
++                      "(MIR_GBM_KMS_DEFER_FLIP_WAIT=measured)");
++        break;
++    }
++
+     // If any of the outputs have a CRTC mismatch, we will want to set all of them
+     // so that they're all showing the same buffer.
+     bool has_crtc_mismatch = false;
+@@ -189,6 +205,8 @@ void mgg::DisplaySink::set_crtc(FBHandle const& forced_frame)
+ 
+ void mgg::DisplaySink::post()
+ {
++    auto const post_started = clock->now();
++
+     /*
+      * We might not have waited for the previous frame to page flip yet.
+      * This is good because it maximizes the time available to spend rendering
+@@ -196,6 +214,7 @@ void mgg::DisplaySink::post()
+      * point before the next schedule_page_flip().
+      */
+     wait_for_page_flip();
++    auto const waited_for_flip_before = clock->now() - post_started;
+ 
+     if (!next_swap)
+     {
+@@ -208,13 +227,26 @@ void mgg::DisplaySink::post()
+      */
+     scheduled_fb = std::move(next_swap);
+     next_swap = nullptr;
++    auto const frame_started =
++        [this]() -> std::optional<mir::time::Timestamp>
++        {
++            if (auto const frame = dynamic_cast<StartedFrame const*>(scheduled_fb.get()))
++                return frame->started();
++            return std::nullopt;
++        }();
+ 
+     /*
+      * Try to schedule a page flip as first preference to avoid tearing.
+      * [will complete in a background thread]
+      */
+-    if (!needs_set_crtc && !schedule_page_flip(*scheduled_fb))
+-        needs_set_crtc = true;
++    bool flip_scheduled = false;
++    if (!needs_set_crtc)
++    {
++        flip_scheduled = schedule_page_flip(*scheduled_fb);
++        if (!flip_scheduled)
++            needs_set_crtc = true;
++    }
++    auto const flip_scheduled_at = clock->now();
+ 
+     /*
+      * Fallback blitting: Not pretty, since it may tear. VirtualBox seems
+@@ -257,10 +289,52 @@ void mgg::DisplaySink::post()
+         /*
+          * Not in clone mode? We can afford to wait for the page flip then,
+          * making us double-buffered (noticeably less laggy than the triple
+-         * buffering that clone mode requires).
++         * buffering that clone mode requires) - unless frames take so long
++         * that waiting here costs every other blank (see FlipWait).
+          */
+         if (outputs.size() == 1)
+-            wait_for_page_flip();
++        {
++            if (flip_scheduled && frame_started)
++            {
++                auto const rate = outputs.front()->max_refresh_rate();
++                auto const period = rate > 0 ?
++                    std::chrono::duration_cast<FlipWait::Duration>(std::chrono::nanoseconds{1'000'000'000 / rate}) :
++                    FlipWait::Duration::zero();
++                /* From the renderer's start of this frame to its flip being
++                 * scheduled, less the wait for the flip before: the time the
++                 * renderer has nothing to draw lies before the start, so a
++                 * frame made quickly counts as quick however long since the
++                 * one before it.
++                 */
++                auto const took = flip_scheduled_at - *frame_started - waited_for_flip_before;
++                if (flip_wait.frame_took(took, period))
++                {
++                    ++flip_wait_changes;
++                    if (flip_wait_changes <= 10 || flip_wait_changes % 100 == 0)
++                    {
++                        auto const ms = [](auto d) { return std::chrono::duration<double, std::milli>{d}.count(); };
++                        if (flip_wait.defers())
++                        {
++                            mir::log_info(
++                                "Page flips: a frame took %.1f ms from its start to its flip of a %.1f ms period; "
++                                "post() leaves the wait for its flip to the next post() (%d changes so far)",
++                                ms(took), ms(period), flip_wait_changes);
++                        }
++                        else
++                        {
++                            mir::log_info(
++                                "Page flips: %d frames in a row took less than %.1f ms from their start to their flip; "
++                                "post() waits for its flip again (%d changes so far)",
++                                FlipWait::frames_to_wait_again,
++                                ms(period - period / FlipWait::margin_divisor - period / FlipWait::band_divisor),
++                                flip_wait_changes);
++                        }
++                    }
++                }
++            }
++            if (!flip_wait.defers())
++                wait_for_page_flip();
++        }
+ 
+         /*
+          * TODO: If you're optimistic about your GPU performance and/or
+--- a/src/platforms/gbm-kms/server/kms/display_sink.h
++++ b/src/platforms/gbm-kms/server/kms/display_sink.h
+@@ -24,10 +24,14 @@
+ #include <mir/graphics/platform.h>
+ #include "platform_common.h"
+ #include <mir/graphics/kms_framebuffer.h>
++#include "flip_wait.h"
++#include <mir/time/steady_clock.h>
+ 
+ #include <vector>
+ #include <memory>
+ #include <atomic>
++#include <chrono>
++#include <optional>
+ 
+ namespace mir
+ {
+@@ -54,7 +58,8 @@ public:
+         std::shared_ptr<DisplayReport> const& listener,
+         std::vector<std::shared_ptr<KMSOutput>> const& outputs,
+         geometry::Rectangle const& area,
+-        glm::mat2 const& transformation);
++        glm::mat2 const& transformation,
++        std::shared_ptr<mir::time::Clock const> clock = std::make_shared<mir::time::SteadyClock>());
+     ~DisplaySink();
+ 
+     geometry::Rectangle view_area() const override;
+@@ -107,6 +112,12 @@ private:
+     std::atomic<bool> needs_set_crtc;
+     std::chrono::milliseconds recommend_sleep{0};
+     bool page_flips_pending;
++
++    /* Whether post() waits for its flip, or leaves that to the next post() */
++    FlipWait flip_wait;
++    /* The time against which post() measures frames (see StartedFrame) */
++    std::shared_ptr<mir::time::Clock const> const clock;
++    int flip_wait_changes{0};
+ };
+ 
+ }
+--- /dev/null
++++ b/src/platforms/gbm-kms/server/kms/flip_wait.cpp
+@@ -0,0 +1,106 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "flip_wait.h"
++
++#include <mir/log.h>
++
++#include <cstdlib>
++#include <cstring>
++
++namespace mgg = mir::graphics::gbm;
++
++auto mgg::FlipWait::mode_from_environment() -> Mode
++{
++    auto const value = std::getenv("MIR_GBM_KMS_DEFER_FLIP_WAIT");
++    if (!value || !*value || std::strcmp(value, "off") == 0)
++    {
++        return Mode::at_once;
++    }
++    if (std::strcmp(value, "always") == 0)
++    {
++        return Mode::deferred;
++    }
++    if (std::strcmp(value, "measured") == 0)
++    {
++        return Mode::measured;
++    }
++    mir::log_warning(
++        "MIR_GBM_KMS_DEFER_FLIP_WAIT=%s is none of off, always and measured: the flip is waited for at once",
++        value);
++    return Mode::at_once;
++}
++
++mgg::FlipWait::FlipWait(Mode mode)
++    : mode_{mode},
++      deferring{mode == Mode::deferred}
++{
++}
++
++auto mgg::FlipWait::mode() const -> Mode
++{
++    return mode_;
++}
++
++auto mgg::FlipWait::defers() const -> bool
++{
++    return deferring;
++}
++
++auto mgg::FlipWait::frame_took(Duration chain, Duration frame_period) -> bool
++{
++    if (mode_ != Mode::measured || frame_period <= Duration::zero())
++    {
++        return false;
++    }
++    if (chain > pause_periods * frame_period)
++    {
++        // A stall (a shader compiled, the renderer blocked): says nothing about the frame rate
++        return false;
++    }
++
++    auto const too_long = frame_period - frame_period / margin_divisor;
++    auto const well_within = too_long - frame_period / band_divisor;
++
++    if (chain > too_long)
++    {
++        frames_within = 0;
++        if (!deferring)
++        {
++            deferring = true;
++            return true;
++        }
++        return false;
++    }
++
++    if (deferring)
++    {
++        if (chain < well_within)
++        {
++            if (++frames_within >= frames_to_wait_again)
++            {
++                frames_within = 0;
++                deferring = false;
++                return true;
++            }
++        }
++        else
++        {
++            frames_within = 0;
++        }
++    }
++    return false;
++}
+--- /dev/null
++++ b/src/platforms/gbm-kms/server/kms/flip_wait.h
+@@ -0,0 +1,127 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_GRAPHICS_GBM_FLIP_WAIT_H_
++#define MIR_GRAPHICS_GBM_FLIP_WAIT_H_
++
++#include <chrono>
++#include <optional>
++
++namespace mir
++{
++namespace graphics
++{
++namespace gbm
++{
++/**
++ * When a display sink of one output waits for the page flip it has just
++ * scheduled.
++ *
++ * Waiting at the end of post() makes the next frame start at the vertical
++ * blank: its whole chain (the renderer's CPU work, the GPU, scheduling the
++ * flip, which on some drivers waits for the GPU) has one frame period to
++ * catch the next blank, and a chain a little longer than that is shown a
++ * period late, every time: 60 frames per second fall to 30. Leaving the wait
++ * to the start of the next post() lets the next frame be made while the
++ * flip is pending; the cost is one more frame of latency between what the
++ * renderer reads (input, animation time) and the screen.
++ *
++ * The decision follows how long frames take to make, from the renderer's
++ * start of the frame (see StartedFrame) to its flip being scheduled, not the
++ * time between two frames: a renderer that has nothing new to draw for a
++ * while (a video of 24 or 30 frames per second, a client animating slowly)
++ * makes its frames quickly however far apart they are. Nor does it follow
++ * when a flip is scheduled within the period: a frame that follows a late
++ * one is scheduled soon after the blank it missed and looks early, so a rule
++ * by phase waits again every other frame.
++ *
++ * MIR_GBM_KMS_DEFER_FLIP_WAIT selects the mode: "off" (or unset) waits at
++ * the end of post(), as Mir does; "always" leaves every wait to the
++ * next post(); "measured" leaves it while frames take longer than a period
++ * less a margin, and waits again once they have stayed well within it for a
++ * while.
++ */
++class FlipWait
++{
++public:
++    enum class Mode
++    {
++        at_once,
++        deferred,
++        measured
++    };
++
++    using Duration = std::chrono::steady_clock::duration;
++
++    /// The mode MIR_GBM_KMS_DEFER_FLIP_WAIT asks for
++    static auto mode_from_environment() -> Mode;
++
++    explicit FlipWait(Mode mode);
++
++    auto mode() const -> Mode;
++
++    /// Whether post() leaves the wait for the flip it scheduled to the next post()
++    auto defers() const -> bool;
++
++    /**
++     * How long one frame took: from its renderer's start to its flip being
++     * scheduled, less the time its post() waited for the flip before it.
++     * Returns whether defers() changed.
++     */
++    auto frame_took(Duration chain, Duration frame_period) -> bool;
++
++    /// A chain longer than period - period/margin_divisor misses the next blank when post() waits
++    static constexpr int margin_divisor{8};
++    /// It must stay below that by period/band_divisor more for post() to wait again...
++    static constexpr int band_divisor{8};
++    /// ...for this many frames in a row
++    static constexpr int frames_to_wait_again{60};
++    /// A frame longer than this many periods is a stall (a shader compiled, the renderer blocked), not a frame rate
++    static constexpr int pause_periods{4};
++
++private:
++    Mode const mode_;
++    bool deferring;
++    int frames_within{0};
++};
++
++/**
++ * A frame that knows when its renderer started it.
++ *
++ * The output surface a renderer draws into notes its first make_current()
++ * after a commit() - the renderer beginning a frame - and gives that time to
++ * the framebuffer the next commit() returns. Display sinks read it to tell
++ * how long the frame took to make; a framebuffer from anywhere else does not
++ * implement this, and its frame says nothing about that.
++ */
++class StartedFrame
++{
++public:
++    virtual ~StartedFrame() = default;
++
++    virtual void set_started(std::chrono::steady_clock::time_point at) = 0;
++    virtual auto started() const -> std::optional<std::chrono::steady_clock::time_point> = 0;
++
++protected:
++    StartedFrame() = default;
++    StartedFrame(StartedFrame const&) = default;
++    auto operator=(StartedFrame const&) -> StartedFrame& = default;
++};
++}
++}
++}
++
++#endif /* MIR_GRAPHICS_GBM_FLIP_WAIT_H_ */
+--- a/tests/unit-tests/platforms/gbm-kms/kms/CMakeLists.txt
++++ b/tests/unit-tests/platforms/gbm-kms/kms/CMakeLists.txt
+@@ -2,6 +2,7 @@ mir_add_wrapped_executable(mir_unit_tests_gbm-kms NOINSTALL
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_platform.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_display_generic.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_display_sink.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_flip_wait.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_display_multi_monitor.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_display_configuration.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_real_kms_output.cpp
+--- a/tests/unit-tests/platforms/gbm-kms/kms/test_display_sink.cpp
++++ b/tests/unit-tests/platforms/gbm-kms/kms/test_display_sink.cpp
+@@ -29,6 +29,8 @@
+ #include <mir/test/doubles/fake_renderable.h>
+ #include <mir/graphics/transformation.h>
+ #include "mock_kms_output.h"
++#include <mir_test_framework/temporary_environment_value.h>
++#include <mir/test/doubles/advanceable_clock.h>
+ 
+ #include <fcntl.h>
+ #include <gtest/gtest.h>
+@@ -43,6 +45,7 @@ using namespace mir::test::doubles;
+ using namespace mir_test_framework;
+ using namespace mir::graphics;
+ using namespace mir::graphics::gbm;
++using namespace std::chrono_literals;
+ using mir::report::null_display_report;
+ 
+ namespace
+@@ -245,3 +248,213 @@ TEST_F(MesaDisplaySinkTest, transformation_not_implemented_internally)
+ 
+     EXPECT_EQ(rotate_left, sink.transformation());
+ }
++
++namespace
++{
++class StubKMSFramebuffer : public FBHandle
++{
++public:
++    operator uint32_t() const override
++    {
++        return 77;
++    }
++
++    auto size() const -> mir::geometry::Size override
++    {
++        return {56, 78};
++    }
++};
++
++/* A frame from an output surface: it knows when its renderer started it */
++class StubStartedFramebuffer : public StubKMSFramebuffer, public StartedFrame
++{
++public:
++    explicit StubStartedFramebuffer(std::chrono::steady_clock::time_point at)
++        : started_at{at}
++    {
++    }
++
++    void set_started(std::chrono::steady_clock::time_point at) override
++    {
++        started_at = at;
++    }
++
++    auto started() const -> std::optional<std::chrono::steady_clock::time_point> override
++    {
++        return started_at;
++    }
++
++private:
++    std::optional<std::chrono::steady_clock::time_point> started_at;
++};
++}
++
++TEST_F(MesaDisplaySinkTest, post_waits_for_the_flip_it_scheduled_by_default)
++{
++    mir_test_framework::TemporaryEnvironmentValue const switch_unset{"MIR_GBM_KMS_DEFER_FLIP_WAIT", nullptr};
++    graphics::gbm::DisplaySink sink(
++        drm_fd,
++        gbm,
++        graphics::gbm::BypassOption::allowed,
++        null_display_report(),
++        {mock_kms_output},
++        display_area,
++        identity);
++
++    for (int frame = 0; frame < 3; ++frame)
++    {
++        InSequence seq;
++        EXPECT_CALL(*mock_kms_output, schedule_page_flip_thunk(_)).WillOnce(Return(true));
++        EXPECT_CALL(*mock_kms_output, wait_for_page_flip());
++        sink.set_next_image(std::make_unique<StubKMSFramebuffer>());
++        sink.post();
++        Mock::VerifyAndClearExpectations(mock_kms_output.get());
++    }
++}
++
++TEST_F(MesaDisplaySinkTest, with_the_wait_deferred_post_leaves_its_flip_pending_for_the_next_post)
++{
++    mir_test_framework::TemporaryEnvironmentValue const always{"MIR_GBM_KMS_DEFER_FLIP_WAIT", "always"};
++    graphics::gbm::DisplaySink sink(
++        drm_fd,
++        gbm,
++        graphics::gbm::BypassOption::allowed,
++        null_display_report(),
++        {mock_kms_output},
++        display_area,
++        identity);
++
++    EXPECT_CALL(*mock_kms_output, schedule_page_flip_thunk(_)).WillOnce(Return(true));
++    EXPECT_CALL(*mock_kms_output, wait_for_page_flip()).Times(0);
++    sink.set_next_image(std::make_unique<StubKMSFramebuffer>());
++    sink.post();
++    Mock::VerifyAndClearExpectations(mock_kms_output.get());
++
++    for (int frame = 0; frame < 3; ++frame)
++    {
++        InSequence seq;
++        // The flip before first, never two pending
++        EXPECT_CALL(*mock_kms_output, wait_for_page_flip());
++        EXPECT_CALL(*mock_kms_output, schedule_page_flip_thunk(_)).WillOnce(Return(true));
++        sink.set_next_image(std::make_unique<StubKMSFramebuffer>());
++        sink.post();
++        Mock::VerifyAndClearExpectations(mock_kms_output.get());
++    }
++
++    // Whoever needs the flip done (a configuration change) still gets it
++    EXPECT_CALL(*mock_kms_output, wait_for_page_flip());
++    sink.wait_for_page_flip();
++}
++
++namespace
++{
++/* A sink of one output, measured, on a clock the test turns */
++struct MeasuredSink
++{
++    MeasuredSink(
++        mir::Fd const& drm_fd,
++        std::shared_ptr<gbm_device> const& gbm,
++        std::shared_ptr<KMSOutput> const& output,
++        mir::geometry::Rectangle const& area,
++        glm::mat2 const& transform)
++        : measured{"MIR_GBM_KMS_DEFER_FLIP_WAIT", "measured"},
++          clock{std::make_shared<AdvanceableClock>()},
++          sink{drm_fd, gbm, BypassOption::allowed, null_display_report(), {output}, area, transform, clock}
++    {
++    }
++
++    /* A frame whose renderer starts now and takes this long to the post() */
++    void frame(std::chrono::milliseconds rendering)
++    {
++        auto frame = std::make_unique<StubStartedFramebuffer>(clock->now());
++        clock->advance_by(rendering);
++        sink.set_next_image(std::move(frame));
++        sink.post();
++    }
++
++    TemporaryEnvironmentValue const measured;
++    std::shared_ptr<AdvanceableClock> const clock;
++    graphics::gbm::DisplaySink sink;
++};
++
++auto const period_60hz = std::chrono::nanoseconds{1'000'000'000 / 60};
++}
++
++TEST_F(MesaDisplaySinkTest, measured_defers_the_wait_after_a_frame_that_took_too_long_and_waits_again_later)
++{
++    MeasuredSink measured{drm_fd, gbm, mock_kms_output, display_area, identity};
++    int waits{0};
++    ON_CALL(*mock_kms_output, wait_for_page_flip()).WillByDefault([&waits] { ++waits; });
++
++    measured.frame(3ms);
++    measured.frame(3ms);
++    EXPECT_EQ(2, waits) << "quick frames: each post() waits for its own flip";
++
++    waits = 0;
++    measured.frame(20ms);
++    EXPECT_EQ(0, waits) << "a frame of 20 ms of a 16.7 ms period: its post() leaves its flip pending";
++
++    waits = 0;
++    measured.frame(3ms);
++    EXPECT_EQ(1, waits) << "the next post() waits for that flip first, and leaves its own";
++
++    waits = 0;
++    for (int i = 0; i < FlipWait::frames_to_wait_again + 1; ++i)
++        measured.frame(3ms);
++    EXPECT_EQ(FlipWait::frames_to_wait_again + 2, waits)
++        << "after enough quick frames, post() waits for its own flip again";
++}
++
++TEST_F(MesaDisplaySinkTest, measured_does_not_count_the_time_the_renderer_has_nothing_to_draw)
++{
++    MeasuredSink measured{drm_fd, gbm, mock_kms_output, display_area, identity};
++    int waits{0};
++    ON_CALL(*mock_kms_output, wait_for_page_flip()).WillByDefault([&waits] { ++waits; });
++
++    // A video of 30 frames per second on a 60 Hz output: a frame every two periods, each drawn in 3 ms
++    for (int i = 0; i < 100; ++i)
++    {
++        measured.frame(3ms);
++        measured.clock->advance_by(2 * period_60hz - 3ms);
++    }
++    EXPECT_EQ(100, waits) << "every post() waits for its own flip";
++}
++
++TEST_F(MesaDisplaySinkTest, measured_does_not_count_the_wait_for_the_flip_before)
++{
++    MeasuredSink measured{drm_fd, gbm, mock_kms_output, display_area, identity};
++    int waits{0};
++    measured.frame(20ms);
++
++    // From now on, each post() first waits 10 ms for the flip before it
++    ON_CALL(*mock_kms_output, wait_for_page_flip()).WillByDefault(
++        [&waits, &measured]
++        {
++            ++waits;
++            measured.clock->advance_by(10ms);
++        });
++    for (int i = 0; i < FlipWait::frames_to_wait_again; ++i)
++        measured.frame(12ms);
++    EXPECT_EQ(FlipWait::frames_to_wait_again + 1, waits)
++        << "frames of 12 ms, 22 ms with the wait for the flip before them, are quick: post() waits for its own flip "
++           "again";
++
++    waits = 0;
++    measured.frame(12ms);
++    EXPECT_EQ(1, waits) << "nothing pending before it: post() waits only for its own flip";
++}
++
++TEST_F(MesaDisplaySinkTest, measured_takes_no_decision_on_frames_whose_start_is_not_known)
++{
++    MeasuredSink measured{drm_fd, gbm, mock_kms_output, display_area, identity};
++    int waits{0};
++    ON_CALL(*mock_kms_output, wait_for_page_flip()).WillByDefault([&waits] { ++waits; });
++
++    for (int i = 0; i < 10; ++i)
++    {
++        measured.clock->advance_by(40ms);
++        measured.sink.set_next_image(std::make_unique<StubKMSFramebuffer>());
++        measured.sink.post();
++    }
++    EXPECT_EQ(10, waits) << "every post() waits for its own flip";
++}
+--- /dev/null
++++ b/tests/unit-tests/platforms/gbm-kms/kms/test_flip_wait.cpp
+@@ -0,0 +1,183 @@
++/*
++ * Copyright © 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or 3 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/platforms/gbm-kms/server/kms/flip_wait.h"
++#include <mir_test_framework/temporary_environment_value.h>
++
++#include <gtest/gtest.h>
++
++using namespace std::chrono_literals;
++using mir::graphics::gbm::FlipWait;
++using mir_test_framework::TemporaryEnvironmentValue;
++
++namespace
++{
++auto const period = std::chrono::duration_cast<FlipWait::Duration>(1000ms) / 60;   // 16.67 ms
++auto const late = 18ms;          // more than a period less its margin (14.58 ms)
++auto const in_between = 13ms;    // within the margin, not below the band (12.5 ms)
++auto const quick = 8ms;
++}
++
++TEST(FlipWait, the_switch_selects_the_mode)
++{
++    {
++        TemporaryEnvironmentValue const unset{"MIR_GBM_KMS_DEFER_FLIP_WAIT", nullptr};
++        EXPECT_EQ(FlipWait::Mode::at_once, FlipWait::mode_from_environment());
++    }
++    {
++        TemporaryEnvironmentValue const off{"MIR_GBM_KMS_DEFER_FLIP_WAIT", "off"};
++        EXPECT_EQ(FlipWait::Mode::at_once, FlipWait::mode_from_environment());
++    }
++    {
++        TemporaryEnvironmentValue const always{"MIR_GBM_KMS_DEFER_FLIP_WAIT", "always"};
++        EXPECT_EQ(FlipWait::Mode::deferred, FlipWait::mode_from_environment());
++    }
++    {
++        TemporaryEnvironmentValue const measured{"MIR_GBM_KMS_DEFER_FLIP_WAIT", "measured"};
++        EXPECT_EQ(FlipWait::Mode::measured, FlipWait::mode_from_environment());
++    }
++    {
++        TemporaryEnvironmentValue const other{"MIR_GBM_KMS_DEFER_FLIP_WAIT", "yes"};
++        EXPECT_EQ(FlipWait::Mode::at_once, FlipWait::mode_from_environment());
++    }
++}
++
++TEST(FlipWait, at_once_never_defers)
++{
++    FlipWait wait{FlipWait::Mode::at_once};
++    for (int i = 0; i < 10; ++i)
++    {
++        EXPECT_FALSE(wait.frame_took(late, period));
++        EXPECT_FALSE(wait.defers());
++    }
++}
++
++TEST(FlipWait, deferred_always_defers)
++{
++    FlipWait wait{FlipWait::Mode::deferred};
++    EXPECT_TRUE(wait.defers());
++    for (int i = 0; i < 100; ++i)
++    {
++        EXPECT_FALSE(wait.frame_took(quick, period));
++        EXPECT_TRUE(wait.defers());
++    }
++}
++
++TEST(FlipWait, measured_waits_while_frames_fit_in_a_period)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    EXPECT_FALSE(wait.defers());
++    for (int i = 0; i < 100; ++i)
++    {
++        EXPECT_FALSE(wait.frame_took(in_between, period));
++        EXPECT_FALSE(wait.defers());
++    }
++}
++
++TEST(FlipWait, measured_defers_from_the_first_frame_that_takes_too_long)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    EXPECT_FALSE(wait.frame_took(quick, period));
++    EXPECT_TRUE(wait.frame_took(late, period));
++    EXPECT_TRUE(wait.defers());
++}
++
++TEST(FlipWait, measured_keeps_deferring_while_frames_are_not_well_within_a_period)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    wait.frame_took(late, period);
++    for (int i = 0; i < 1000; ++i)
++    {
++        EXPECT_FALSE(wait.frame_took(in_between, period));
++        EXPECT_TRUE(wait.defers());
++    }
++}
++
++TEST(FlipWait, measured_waits_again_after_enough_quick_frames_in_a_row)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    wait.frame_took(late, period);
++
++    for (int i = 1; i < FlipWait::frames_to_wait_again; ++i)
++    {
++        EXPECT_FALSE(wait.frame_took(quick, period));
++        EXPECT_TRUE(wait.defers());
++    }
++    EXPECT_TRUE(wait.frame_took(quick, period));
++    EXPECT_FALSE(wait.defers());
++}
++
++TEST(FlipWait, a_frame_that_is_not_quick_starts_the_count_again)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    wait.frame_took(late, period);
++
++    for (int i = 1; i < FlipWait::frames_to_wait_again; ++i)
++        wait.frame_took(quick, period);
++    wait.frame_took(in_between, period);
++    for (int i = 1; i < FlipWait::frames_to_wait_again; ++i)
++    {
++        wait.frame_took(quick, period);
++        EXPECT_TRUE(wait.defers());
++    }
++    EXPECT_TRUE(wait.frame_took(quick, period));
++    EXPECT_FALSE(wait.defers());
++}
++
++TEST(FlipWait, a_late_frame_starts_the_count_again)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    wait.frame_took(late, period);
++
++    for (int i = 1; i < FlipWait::frames_to_wait_again; ++i)
++        wait.frame_took(quick, period);
++    EXPECT_FALSE(wait.frame_took(late, period));
++    EXPECT_TRUE(wait.defers());
++    for (int i = 1; i < FlipWait::frames_to_wait_again; ++i)
++        wait.frame_took(quick, period);
++    EXPECT_TRUE(wait.defers());
++}
++
++TEST(FlipWait, a_pause_of_the_renderer_is_no_frame)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    EXPECT_FALSE(wait.frame_took(5 * period, period));
++    EXPECT_FALSE(wait.defers());
++
++    wait.frame_took(late, period);
++    for (int i = 1; i < FlipWait::frames_to_wait_again; ++i)
++        wait.frame_took(quick, period);
++    // A pause neither counts as quick nor starts the count again
++    EXPECT_FALSE(wait.frame_took(1s, period));
++    EXPECT_TRUE(wait.defers());
++    EXPECT_TRUE(wait.frame_took(quick, period));
++    EXPECT_FALSE(wait.defers());
++}
++
++TEST(FlipWait, the_thresholds_follow_the_period)
++{
++    auto const period_120 = std::chrono::duration_cast<FlipWait::Duration>(1000ms) / 120;  // 8.33 ms
++    FlipWait wait{FlipWait::Mode::measured};
++    EXPECT_FALSE(wait.frame_took(7ms, period_120));
++    EXPECT_TRUE(wait.frame_took(8ms, period_120));
++}
++
++TEST(FlipWait, no_period_means_no_decision)
++{
++    FlipWait wait{FlipWait::Mode::measured};
++    EXPECT_FALSE(wait.frame_took(late, FlipWait::Duration::zero()));
++    EXPECT_FALSE(wait.defers());
++}
