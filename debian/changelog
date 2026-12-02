@@ -17,6 +17,10 @@ mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro11) re
     a buffer complete. The first frame of a new sink takes a buffer
     untested. A framebuffer is not removed while no commit took it off its
     plane.
+  * debian/patches/4014: the framebuffer an atomic-kms display sink clears
+    the screen with covers the mode (2013 did this for gbm-kms only; with
+    the area's logical size, smaller than the mode on a scaled output, the
+    first mode set of mir:atomic-kms is refused with ENOSPC).
 
  -- lexia lim <limlexia@gmail.com>  Wed, 02 Dec 2026 08:55:00 +0900
 
