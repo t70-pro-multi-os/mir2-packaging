@@ -34,3 +34,4 @@
 4014_atomic-kms-initial-framebuffer-covers-the-mode.patch
 4015_atomic-kms-content-format-per-output.patch
 6001_gbm-kms-page-flip-wait-follows-frame-time.patch
+6002_wayland-dmabuf-commit-waits-for-client-gpu.patch
