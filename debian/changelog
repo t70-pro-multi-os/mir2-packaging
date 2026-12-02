@@ -1,3 +1,30 @@
+mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro12) resolute; urgency=medium
+
+  * debian/patches/4015: an atomic-kms output keeps the format of its
+    content (the output surface made last for any of its display sinks) and
+    gives it to every new sink, so that the new sink of a renderer that
+    keeps its output surface when a display is switched off and on again
+    (qtmir) takes buffers for the plane below.
+  * debian/patches/6001: MIR_GBM_KMS_DEFER_FLIP_WAIT=always|measured: a
+    gbm-kms display sink of one output leaves the wait for the page flip it
+    scheduled to the next post(), always or while frames take more than a
+    period less an eighth from the renderer's start of the frame to its
+    flip (back to waiting after 60 frames in a row below a period less a
+    quarter). Off, or unset, it waits at once.
+  * debian/patches/6002: MIR_WAYLAND_WAIT_FOR_CLIENT_GPU=on|<ms>: a commit
+    of a dma-buf without explicit synchronisation is applied once the
+    client's GPU has finished writing it (poll() on its dma-bufs), up to the
+    limit (100 ms for "on"); a newer commit takes the place of one whose
+    buffer is still being drawn. Synchronized subsurfaces and the surfaces
+    that have them are not held. Off, or unset, commits are applied at once.
+  * debian/patches/6003: MIR_DMABUF_HIDE_WIDE_AFBC=1: linux-dmabuf does not
+    advertise the Arm AFBC modifiers with 32x8 superblocks, so that clients
+    of a Mali Bifrost/Valhall GPU allocate 16x16 superblocks, which keep
+    transaction elimination and partial updates. Such buffers are still
+    imported.
+
+ -- lexia lim <limlexia@gmail.com>  Wed, 02 Dec 2026 20:30:00 +0900
+
 mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro11) resolute; urgency=medium
 
   * debian/patches/4006: a dma-buf whose exporter cannot be read (Mir out of
