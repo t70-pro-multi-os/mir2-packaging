@@ -1,0 +1,191 @@
+Description: atomic-kms: an output's content format outlives its display sink
+ A display sink that shows client buffers below its content (4007) blends
+ that content over them, and takes buffers only while the content is
+ ARGB8888; the output surface made through the sink's GBM allocator tells
+ it the format. A renderer may keep its output surface when Mir replaces
+ the sink: qtmir does so for a display that is switched off and on again
+ (Mir makes a new sink for that, and the GBM surface depends on neither
+ sink). Without a note shared by the output's sinks, a new sink knows no
+ format and refuses every buffer for the plane below, so protected video
+ stays black once a display is switched off and on.
+ .
+ The display keeps the note of the format per output and gives it to each
+ sink of that output: a surface made for any of them sets it, and a sink
+ that is given no note keeps one of its own.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-02
+--- a/src/platforms/atomic-kms/server/kms/display.cpp
++++ b/src/platforms/atomic-kms/server/kms/display.cpp
+@@ -388,6 +388,11 @@ void mga::Display::configure_locked(
+                 /* If we need a modeset we'll create a new set
+                  * of `DisplaySink`s
+                  */
++                auto& content_format = content_formats[out.id.as_value()];
++                if (!content_format)
++                {
++                    content_format = std::make_shared<std::atomic<uint32_t>>(0);
++                }
+                 auto db = std::make_unique<DisplaySink>(
+                     drm_fd,
+                     gbm,
+@@ -396,7 +401,8 @@ void mga::Display::configure_locked(
+                     std::move(kms_output),
+                     out.extents(),
+                     transform,
+-                    gbm_quirks);
++                    gbm_quirks,
++                    content_format);
+ 
+                 display_buffers_new.push_back(std::move(db));
+             }
+--- a/src/platforms/atomic-kms/server/kms/display.h
++++ b/src/platforms/atomic-kms/server/kms/display.h
+@@ -25,6 +25,8 @@
+ #include "real_kms_display_configuration.h"
+ 
+ #include <atomic>
++#include <cstdint>
++#include <map>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -92,6 +94,13 @@ private:
+     mir::udev::Monitor monitor;
+     std::shared_ptr<KMSOutputContainer> const output_container;
+     std::vector<std::unique_ptr<DisplaySink>> display_sinks;
++    /* For each output, the DRM format of the output surface made last for one
++     * of its sinks; given to every sink of that output. A renderer may keep
++     * its output surface when the output's sink is replaced (qtmir does, for
++     * a display switched off and on again), and the new sink is to know what
++     * it blends without a surface made through it.
++     */
++    std::map<int, std::shared_ptr<std::atomic<uint32_t>>> content_formats;
+     mutable RealKMSDisplayConfiguration current_display_configuration;
+     mutable std::atomic<bool> dirty_configuration;
+ 
+--- a/src/platforms/atomic-kms/server/kms/display_buffer.cpp
++++ b/src/platforms/atomic-kms/server/kms/display_buffer.cpp
+@@ -62,7 +62,8 @@ mga::DisplaySink::DisplaySink(
+     std::shared_ptr<KMSOutput> output,
+     geom::Rectangle const& area,
+     glm::mat2 const& transformation,
+-    std::shared_ptr<GbmQuirks> const& gbm_quirks)
++    std::shared_ptr<GbmQuirks> const& gbm_quirks,
++    std::shared_ptr<std::atomic<uint32_t>> content_format)
+     : DmaBufDisplayAllocator(gbm, drm_fd),
+       gbm{std::move(gbm)},
+       listener(listener),
+@@ -71,7 +72,7 @@ mga::DisplaySink::DisplaySink(
+       transform{transformation},
+       needs_set_crtc{false},
+       gbm_quirks{gbm_quirks},
+-      content_format{std::make_shared<std::atomic<uint32_t>>(0)}
++      content_format{content_format ? std::move(content_format) : std::make_shared<std::atomic<uint32_t>>(0)}
+ {
+     listener->report_successful_setup_of_native_resources();
+ 
+--- a/src/platforms/atomic-kms/server/kms/display_sink.h
++++ b/src/platforms/atomic-kms/server/kms/display_sink.h
+@@ -88,7 +88,8 @@ public:
+         std::shared_ptr<KMSOutput> output,
+         geometry::Rectangle const& area,
+         glm::mat2 const& transformation,
+-        std::shared_ptr<GbmQuirks> const& gbm_quirks);
++        std::shared_ptr<GbmQuirks> const& gbm_quirks,
++        std::shared_ptr<std::atomic<uint32_t>> content_format = nullptr);
+     ~DisplaySink();
+ 
+     geometry::Rectangle view_area() const override;
+@@ -169,7 +170,11 @@ private:
+     std::shared_ptr<GbmQuirks> const gbm_quirks;
+ 
+     // Client buffers passed through to the plane below (protected video)
+-    /* The DRM format of the GL output surface, 0 until one is made: it must have alpha to be blended */
++    /* The DRM format of the GL output surface, 0 until one is made: it must have alpha to be blended.
++     * Shared with the output's earlier and later sinks: a renderer may keep its
++     * surface for the sink that replaces this one (a display switched off and
++     * on again), and the format is that of the surface made last.
++     */
+     std::shared_ptr<std::atomic<uint32_t>> const content_format;
+     /* Set once ClientBufferPassthroughSink was given out; until then post() is as it ever was */
+     std::atomic<bool> passthrough_offered{false};
+--- a/tests/unit-tests/platforms/atomic-kms/kms/test_display_sink_passthrough.cpp
++++ b/tests/unit-tests/platforms/atomic-kms/kms/test_display_sink_passthrough.cpp
+@@ -285,7 +285,7 @@ struct AtomicDisplaySinkPassthrough : Test
+         ON_CALL(mock_drm, drmModeRmFB(_, _)).WillByDefault(Return(0));
+     }
+ 
+-    auto make_sink() -> std::unique_ptr<mga::DisplaySink>
++    auto make_sink(std::shared_ptr<std::atomic<uint32_t>> content_format = nullptr) -> std::unique_ptr<mga::DisplaySink>
+     {
+         return std::make_unique<mga::DisplaySink>(
+             mir::Fd{mir::IntOwnedFd{drm_fd}},
+@@ -295,7 +295,8 @@ struct AtomicDisplaySinkPassthrough : Test
+             output,
+             screen,
+             glm::mat2{1},
+-            nullptr);
++            nullptr,
++            std::move(content_format));
+     }
+ 
+     /* What a renderer does to get its output surface: the sink hears the format */
+@@ -1475,3 +1476,57 @@ TEST_F(AtomicDisplaySinkPassthrough, a_result_that_cannot_be_told_to_be_protecte
+     Mock::VerifyAndClearExpectations(output.get());
+     Mock::VerifyAndClearExpectations(&mock_drm);
+ }
++
++TEST_F(AtomicDisplaySinkPassthrough, a_sink_that_replaces_another_knows_the_format_of_the_surface_made_for_that_one)
++{
++    auto const content_format = std::make_shared<std::atomic<uint32_t>>(0);
++    {
++        auto const first = make_sink(content_format);
++        make_content_surface(*first, DRM_FORMAT_ARGB8888);
++        post_frame(*first, 1);
++    }
++
++    // The renderer keeps its surface: nothing is made through the new sink
++    auto const sink = make_sink(content_format);
++    auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++    ASSERT_THAT(passthrough, NotNull());
++    post_frame(*sink, 2);
++
++    EXPECT_CALL(*output, test_underlay(IsFramebuffer(2), IsUnderlayOf(55))).WillOnce(Return(true));
++    EXPECT_TRUE(passthrough->place_below(element(video, place), placed()));
++    Mock::VerifyAndClearExpectations(output.get());
++
++    EXPECT_CALL(*output, page_flip_with_underlay(IsFramebuffer(3), IsUnderlayOf(55))).WillOnce(Return(true));
++    post_frame(*sink, 3);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_sink_with_no_surface_made_for_its_output_puts_nothing_below)
++{
++    auto const sink = make_sink(std::make_shared<std::atomic<uint32_t>>(0));
++    auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++    ASSERT_THAT(passthrough, NotNull());
++    post_frame(*sink, 1);
++
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_CALL(*output, page_flip_with_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->place_below(element(video, place), placed()));
++    post_frame(*sink, 2);
++}
++
++TEST_F(AtomicDisplaySinkPassthrough, a_surface_made_later_for_the_output_tells_the_sinks_its_format)
++{
++    auto const content_format = std::make_shared<std::atomic<uint32_t>>(0);
++    {
++        auto const first = make_sink(content_format);
++        make_content_surface(*first, DRM_FORMAT_ARGB8888);
++    }
++    auto const sink = make_sink(content_format);
++    // Another size, say: the renderer makes a new surface, without alpha this time
++    make_content_surface(*sink, DRM_FORMAT_XRGB8888);
++    auto const passthrough = sink->acquire_compatible_allocator<mg::ClientBufferPassthroughSink>();
++    ASSERT_THAT(passthrough, NotNull());
++    post_frame(*sink, 1);
++
++    EXPECT_CALL(*output, test_underlay(_, _)).Times(0);
++    EXPECT_FALSE(passthrough->place_below(element(video, place), placed()));
++}
