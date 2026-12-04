@@ -1,0 +1,411 @@
+Description: Wayland: a buffer that fails to import for want of memory skips its frame
+ A commit's buffer is imported when the commit is applied, and a failed
+ import ends the client: its connection is closed and all its surfaces go.
+ A driver out of memory for the image (EGL_BAD_ALLOC) is not the client's
+ fault and may pass, so such a failure costs the commit's buffer only. The
+ surface keeps what it shows. The client gets the buffer back
+ (wl_buffer.release, or the release point of an explicit-sync commit), so
+ that it can draw into it again, and the commit's frame callbacks follow the
+ heartbeat, so that its next frame is not held up. Nothing is submitted for
+ the surface until a buffer imports: the viewport and the scale wait for that
+ buffer, also across a commit that attaches no buffer, while orientation,
+ mirror mode and the opaque region apply at once, as on a commit without a
+ buffer. The skipped frame is not shown later: a client that commits
+ nothing more after it leaves the surface with what it showed before.
+ .
+ A run of such failures on one surface ends the client as before once it
+ has lasted longer than five seconds and counts more than ten commits, so
+ that a buffer that never imports does not leave the window of a client
+ that keeps committing frozen. A run is the failures with no buffer imported
+ between them and no gap between two longer than five seconds, so that a
+ surface that commits seldom is not ended at its second failure.
+ eglMakeCurrent reports EGL_BAD_ALLOC too, when the compositor's context
+ cannot be made current; the same bound applies, and the warnings name the
+ error. They count the commits of a run: the first ten, then every
+ hundredth. The first ten times a surface's buffers import again, then every
+ hundredth, are logged as well.
+ .
+ A commit that waits for the client's GPU (6002) imports its buffer first;
+ a failure there for want of memory makes that commit go without its buffer
+ at once, and the import is not tried again when it is applied.
+ .
+ The texture name a failed import took is given back. linux-dmabuf also
+ checks a buffer when it is created (create_immed); that check still ends
+ the client on any failure.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+---
+diff --git a/src/platform/graphics/egl_wayland_allocator.cpp b/src/platform/graphics/egl_wayland_allocator.cpp
+index d24c0826a7..ca6e160ac1 100644
+--- a/src/platform/graphics/egl_wayland_allocator.cpp
++++ b/src/platform/graphics/egl_wayland_allocator.cpp
+@@ -633,7 +633,12 @@ public:
+             image_attrs);
+ 
+         if (egl_image == EGL_NO_IMAGE_KHR)
+-            BOOST_THROW_EXCEPTION(mg::egl_error("Failed to create EGLImage"));
++        {
++            auto const error = mg::egl_error("Failed to create EGLImage");
++            // The destructor, which gives tex back, does not run
++            glDeleteTextures(1, &tex);
++            BOOST_THROW_EXCEPTION(error);
++        }
+ 
+         /* External images (YUV) only sample through samplerExternalOES. Kept
+          * as they are on ext_tex for renderers that sample them directly
+diff --git a/src/platform/graphics/linux_dmabuf.cpp b/src/platform/graphics/linux_dmabuf.cpp
+index f7d1f1d336..85574403cd 100644
+--- a/src/platform/graphics/linux_dmabuf.cpp
++++ b/src/platform/graphics/linux_dmabuf.cpp
+@@ -1064,14 +1064,24 @@ public:
+ 
+         auto const target = descriptor.target;
+ 
+-        EGLImage image = import_egl_image(
+-            dma_buf.size().width.as_int(),
+-            dma_buf.size().height.as_int(),
+-            dma_buf.format(),
+-            dma_buf.modifier(),
+-            dma_buf.planes(),
+-            dpy,
+-            extensions);
++        EGLImage image;
++        try
++        {
++            image = import_egl_image(
++                dma_buf.size().width.as_int(),
++                dma_buf.size().height.as_int(),
++                dma_buf.format(),
++                dma_buf.modifier(),
++                dma_buf.planes(),
++                dpy,
++                extensions);
++        }
++        catch (...)
++        {
++            // The destructor, which gives tex back, does not run
++            glDeleteTextures(1, &tex);
++            throw;
++        }
+ 
+         glBindTexture(target, tex);
+         extensions.base(dpy).glEGLImageTargetTexture2DOES(target, image);
+diff --git a/src/server/frontend_wayland/wl_surface.cpp b/src/server/frontend_wayland/wl_surface.cpp
+index 8d5cc60b5c..d599ce7b50 100644
+--- a/src/server/frontend_wayland/wl_surface.cpp
++++ b/src/server/frontend_wayland/wl_surface.cpp
+@@ -44,6 +44,7 @@
+ #include <mir/scene/surface.h>
+ #include <mir/shell/surface_specification.h>
+ #include <mir/log.h>
++#include <mir/graphics/egl_error.h>
+ #include "wp_viewporter.h"
+ 
+ #include <chrono>
+@@ -54,6 +55,8 @@
+ #include <limits>
+ #include <optional>
+ #include <wayland-server-core.h>
++#include <EGL/egl.h>
++#include <system_error>
+ #include <mir/graphics/dmabuf_buffer.h>
+ #include <atomic>
+ #include <fcntl.h>
+@@ -584,6 +587,143 @@ auto mf::WlSurface::import_buffer(
+     return buffer;
+ }
+ 
++namespace
++{
++/* An import that may succeed later: the driver had no memory for the image
++ * (EGL_BAD_ALLOC). eglMakeCurrent reports the same code when the compositor's
++ * context cannot be made current; a run of such failures is bounded
++ * (max_import_failure_run) and each warning names the error. */
++bool transient_import_failure(std::system_error const& err)
++{
++    return err.code() == std::error_code{EGL_BAD_ALLOC, mir::graphics::egl_category()};
++}
++
++/* How long, and over how many commits, a run of failed imports on one
++ * surface may go on before the client is ended, as on any other failed
++ * import: a buffer that never imports must not leave the window of a client
++ * that keeps committing frozen. A run is the failures with no buffer imported
++ * between them and no gap between two longer than max_import_failure_run, so
++ * that a surface that commits seldom is not ended at its second failure. */
++auto const max_import_failure_run = std::chrono::seconds{5};
++unsigned const max_import_failures = 10;
++
++/* Whether to log the count-th of something: the first ten, then every
++ * hundredth. */
++bool logged_count(unsigned count)
++{
++    return count <= 10 || count % 100 == 0;
++}
++}
++
++auto mf::WlSurface::import_buffer_or_skip(
++    mw::Weak<ResourceLifetimeTracker> const& weak_buffer,
++    std::optional<SyncPoint> const& release_fence) -> std::shared_ptr<graphics::Buffer>
++{
++    try
++    {
++        auto buffer = import_buffer(weak_buffer, release_fence);
++        buffer_imported();
++        return buffer;
++    }
++    catch (std::system_error const& err)
++    {
++        if (!transient_import_failure(err) || !skip_buffer(weak_buffer, release_fence, err))
++        {
++            throw;
++        }
++        return nullptr;
++    }
++}
++
++auto mf::WlSurface::skip_buffer(
++    mw::Weak<ResourceLifetimeTracker> const& weak_buffer,
++    std::optional<SyncPoint> const& release_fence,
++    std::system_error const& err) -> bool
++{
++    auto const now = std::chrono::steady_clock::now();
++    if (skipped_imports == 0 || now - last_skipped_import > max_import_failure_run)
++    {
++        skipped_imports = 0;
++        first_skipped_import = now;
++    }
++    last_skipped_import = now;
++    ++skipped_imports;
++    auto const run = now - first_skipped_import;
++    auto const run_ms = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(run).count());
++    auto const pid = static_cast<int>(pid_of(wl_resource_get_client(resource)));
++    if (run > max_import_failure_run && skipped_imports > max_import_failures)
++    {
++        mir::log_error(
++            "wl_surface@%u of client pid %d: no buffer imported for %lld ms (%u commits), the last: %s; "
++            "the client is ended",
++            wl_resource_get_id(resource), pid, run_ms, skipped_imports, err.what());
++        return false;
++    }
++    if (logged_count(skipped_imports))
++    {
++        mir::log_warning(
++            "wl_surface@%u of client pid %d: a buffer did not import (%s); the surface keeps what it shows "
++            "(%u commit(s) in a row, %lld ms)",
++            wl_resource_get_id(resource), pid, err.what(), skipped_imports, run_ms);
++    }
++
++    /* The buffer back to the client, as for a buffer shown and replaced:
++     * nothing holds it. */
++    if (release_fence)
++    {
++        auto release = *release_fence;
++        release.signal();
++    }
++    else if (weak_buffer)
++    {
++        wl_resource_post_event(weak_buffer.value(), wayland::Buffer::Opcode::release);
++    }
++    buffer_import_skipped = true;
++    return true;
++}
++
++void mf::WlSurface::buffer_imported()
++{
++    if (skipped_imports == 0)
++    {
++        return;
++    }
++    if (logged_count(++import_recoveries))
++    {
++        mir::log_info(
++            "wl_surface@%u of client pid %d: a buffer imports again after %u commit(s) without one "
++            "(%u time(s) on this surface)",
++            wl_resource_get_id(resource),
++            static_cast<int>(pid_of(wl_resource_get_client(resource))),
++            skipped_imports,
++            import_recoveries);
++    }
++    skipped_imports = 0;
++}
++
++void mf::WlSurface::defer_frame_callbacks(CallbackList const& list)
++{
++    if (list.empty())
++    {
++        return;
++    }
++    heartbeat_quirk_frame_callbacks.insert(end(heartbeat_quirk_frame_callbacks), begin(list), end(list));
++    frame_callback_executor->spawn(
++        [executor = wayland_executor, weak_self = mw::make_weak(this)]
++        {
++            executor->spawn(
++                [weak_self]()
++                {
++                    if (weak_self)
++                    {
++                        auto& self = weak_self.value();
++                        self.send_frame_callbacks(self.heartbeat_quirk_frame_callbacks);
++                    }
++                });
++        }
++    );
++}
++
+ void mf::WlSurface::commit(WlSurfaceState const& state)
+ {
+     if (state.offset)
+@@ -635,19 +775,32 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+         {
+             // Imported at the client's commit (a commit that waited for the client's GPU)
+             current_buffer = state.imported_buffer;
++            buffer_import_skipped = false;
+             needs_buffer_submission = true;
+         }
+         else if (!weak_buffer)
+         {
+             // TODO: unmap surface, and unmap all subsurfaces
++            // (buffer_import_skipped stays: the viewport and scale of a
++            // skipped commit wait for the next buffer that imports)
+             buffer_size_ = std::nullopt;
+             send_frame_callbacks(frame_callbacks);
+         }
+-        else
++        else if (auto const imported = import_buffer_or_skip(weak_buffer, state.release_fence))
+         {
+-            current_buffer = import_buffer(weak_buffer, state.release_fence);
++            current_buffer = imported;
++            buffer_import_skipped = false;
+             needs_buffer_submission = true;
+         }
++        else
++        {
++            // Not shown: this commit's frame callbacks, added above, follow
++            // the heartbeat, so that the client's next frame is not held up
++            frame_callbacks.erase(
++                end(frame_callbacks) - static_cast<CallbackList::difference_type>(state.frame_callbacks.size()),
++                end(frame_callbacks));
++            defer_frame_callbacks(state.frame_callbacks);
++        }
+     }
+     else
+     {
+@@ -683,32 +836,11 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+          * 16ms, capture the current set of requested frame events. Then, after
+          * the delay, send all these quirk frame callbacks.
+          */
+-        if (!state.frame_callbacks.empty())
+-        {
+-            heartbeat_quirk_frame_callbacks.insert(
+-                end(heartbeat_quirk_frame_callbacks),
+-                begin(state.frame_callbacks),
+-                end(state.frame_callbacks));
+-
+-            frame_callback_executor->spawn(
+-                [executor = wayland_executor, weak_self = mw::make_weak(this)]
+-                {
+-                    executor->spawn(
+-                        [weak_self]()
+-                        {
+-                            if (weak_self)
+-                            {
+-                                auto& self = weak_self.value();
+-                                self.send_frame_callbacks(self.heartbeat_quirk_frame_callbacks);
+-                            }
+-                        });
+-                }
+-            );
+-        }
++        defer_frame_callbacks(state.frame_callbacks);
+ 
+     }
+ 
+-    if (needs_buffer_submission && current_buffer)
++    if (needs_buffer_submission && current_buffer && !buffer_import_skipped)
+     {
+         geom::Size logical_size;
+         geom::RectangleD src_sample;
+@@ -921,7 +1053,25 @@ auto mf::WlSurface::hold_for_client_gpu(std::unique_ptr<HeldCommit> superseded)
+      */
+     if (!pending.imported_buffer)
+     {
+-        pending.imported_buffer = import_buffer(pending.buffer.value(), pending.release_fence);
++        try
++        {
++            pending.imported_buffer = import_buffer(pending.buffer.value(), pending.release_fence);
++            buffer_imported();
++        }
++        catch (std::system_error const& err)
++        {
++            /* The commit goes without its buffer now, as one whose import
++             * fails when it is applied does: the import is not tried again. */
++            if (!transient_import_failure(err) || !skip_buffer(pending.buffer.value(), pending.release_fence, err))
++            {
++                throw;
++            }
++            defer_frame_callbacks(pending.frame_callbacks);
++            pending.frame_callbacks.clear();
++            pending.buffer = std::nullopt;
++            pending.release_fence = std::nullopt;
++            return false;
++        }
+     }
+ 
+     auto const now = std::chrono::steady_clock::now();
+diff --git a/src/server/frontend_wayland/wl_surface.h b/src/server/frontend_wayland/wl_surface.h
+index 09bada7be1..63a7969e47 100644
+--- a/src/server/frontend_wayland/wl_surface.h
++++ b/src/server/frontend_wayland/wl_surface.h
+@@ -17,6 +17,8 @@
+ #ifndef MIR_FRONTEND_WL_SURFACE_H
+ #define MIR_FRONTEND_WL_SURFACE_H
+ 
++#include <chrono>
++#include <system_error>
+ #include "fractional_scale_v1.h"
+ #include <mir/geometry/forward.h>
+ #include "wayland_wrapper.h"
+@@ -266,6 +268,34 @@ private:
+     /// The buffer a commit attaches, imported, with the callbacks that release it and send its frame events
+     auto import_buffer(wayland::Weak<ResourceLifetimeTracker> const& buffer, std::optional<SyncPoint> const& release_fence)
+         -> std::shared_ptr<graphics::Buffer>;
++    /// import_buffer(), or nullptr when the import failed for want of memory
++    /// and skip_buffer() let the commit go without its buffer
++    auto import_buffer_or_skip(
++        wayland::Weak<ResourceLifetimeTracker> const& buffer,
++        std::optional<SyncPoint> const& release_fence) -> std::shared_ptr<graphics::Buffer>;
++    /// A commit whose buffer did not import for want of memory (EGL_BAD_ALLOC):
++    /// the client gets the buffer back, the surface keeps what it shows, and
++    /// nothing is submitted for it until a buffer imports. False instead when
++    /// the run of the surface's failed imports has lasted longer than
++    /// max_import_failure_run and counts more than max_import_failures
++    /// (wl_surface.cpp: five seconds, ten commits): the caller then ends the
++    /// client, as on any other failed import.
++    auto skip_buffer(
++        wayland::Weak<ResourceLifetimeTracker> const& buffer,
++        std::optional<SyncPoint> const& release_fence,
++        std::system_error const& err) -> bool;
++    /// A buffer imported, after commits whose buffers did not (for the log)
++    void buffer_imported();
++    /// The latest buffer committed did not import: the one shown stays, and
++    /// nothing is submitted until a buffer imports
++    bool buffer_import_skipped{false};
++    /// The commits of the current run whose buffer did not import, when its
++    /// first and its latest failed, and how often the surface's buffers
++    /// imported again after a run
++    unsigned skipped_imports{0};
++    std::chrono::steady_clock::time_point first_skipped_import{};
++    std::chrono::steady_clock::time_point last_skipped_import{};
++    unsigned import_recoveries{0};
+ 
+     static void complete_commit(WlSurface* surf);
+ 
+@@ -288,6 +318,8 @@ private:
+     wayland::Weak<SyncTimeline> sync_timeline;
+ 
+     void send_frame_callbacks(CallbackList& list);
++    /// Sends \p list's frame callbacks once the heartbeat delay has passed
++    void defer_frame_callbacks(CallbackList const& list);
+ 
+     void attach(std::optional<wl_resource*> const& buffer, int32_t x, int32_t y) override;
+     void damage(int32_t x, int32_t y, int32_t width, int32_t height) override;

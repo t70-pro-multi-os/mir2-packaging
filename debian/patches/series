@@ -38,3 +38,4 @@
 6002_wayland-dmabuf-commit-waits-for-client-gpu.patch
 6003_linux-dmabuf-hide-32x8-afbc-modifiers.patch
 3004_wayland-keys-from-the-shell-reach-the-focused-client.patch
+4016_wayland-buffer-failing-import-for-want-of-memory-skips-its-frame.patch
