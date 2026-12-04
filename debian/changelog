@@ -1,3 +1,22 @@
+mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro13) resolute; urgency=medium
+
+  * debian/patches/3004: a key that the shell hands to a surface with
+    miroil::dispatch_input_event(), such as Lomiri's Back button under an
+    Android window, reaches the surface's client while the surface has the
+    keyboard focus (upstream 59f52bc7), and a release only after a press
+    sent that way. Only keys without an input device take this path, which
+    holds while qtmir's handle_keyboard_event() returns false: Mir's seat
+    gives the keys from devices to the focused client already.
+  * debian/patches/4016: a commit whose buffer fails to import for want of
+    memory (EGL_BAD_ALLOC) keeps what the surface shows and submits nothing
+    until a buffer imports, gives the client the buffer back and does not
+    hold up its frame callbacks, instead of ending the client; a run of such
+    failures on one surface that lasts longer than five seconds and counts
+    more than ten commits still ends it. Other import failures and protocol
+    errors end it as before.
+
+ -- lexia lim <limlexia@gmail.com>  Sat, 05 Dec 2026 02:11:14 +0900
+
 mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro12) resolute; urgency=medium
 
   * debian/patches/4015: an atomic-kms output keeps the format of its
