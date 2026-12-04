@@ -1,0 +1,175 @@
+Description: Wayland: a key the shell hands to a surface reaches its client
+ miroil::dispatch_input_event() gives an input event to a window's surface.
+ The Wayland frontend sends pointer and touch events on to the surface's
+ client but drops keys, so a key that the shell makes itself reaches no
+ client: Lomiri's Back button under an Android window sends KEY_BACK this
+ way.
+ .
+ Such a key goes to the client's wl_keyboards that have the surface focused,
+ as in upstream 59f52bc7. A key for a surface without the keyboard focus is
+ dropped: wl_keyboard.key belongs between enter and leave, and focusing the
+ surface is the shell's job (qtmir activates the window before it hands over
+ a key press). A release goes only after a press sent this way, so that a
+ press dropped for want of focus has no release of its own; the keys pressed
+ are forgotten when the focus moves, as the client lets go of them on leave.
+ A key without XKB modifiers leaves the client with the seat's modifiers.
+ .
+ Unlike upstream, only keys without an input device (device id 0) take this
+ path. qtmir's WindowManagementPolicy::handle_keyboard_event() returns false,
+ so Mir's seat gives each key from a device to the focused client already;
+ Qt hands that key back to the surface too, and qtmir passes on only the
+ keys that the shell makes (its devicekeys.h). The device check holds only
+ while handle_keyboard_event() returns false, and goes together with it and
+ with qtmir's filter: were it to return true, keys from devices would come
+ only this way, and all be dropped.
+Author: lexia lim <limlexia@gmail.com>
+Origin: backport, https://github.com/canonical/mir/commit/59f52bc7e65f3869faab49f66d3270f983c491c9, with the device check added
+Forwarded: not-needed
+---
+diff --git a/src/server/frontend_wayland/wayland_input_dispatcher.cpp b/src/server/frontend_wayland/wayland_input_dispatcher.cpp
+index 23a19e9c29..4d999671d8 100644
+--- a/src/server/frontend_wayland/wayland_input_dispatcher.cpp
++++ b/src/server/frontend_wayland/wayland_input_dispatcher.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <mir/input/keymap.h>
+ #include <mir/wayland/client.h>
++#include <mir/events/keyboard_event.h>
+ #include <mir/events/pointer_event.h>
+ #include <mir/events/touch_event.h>
+ #include <mir/events/event_builders.h>
+@@ -74,7 +75,28 @@ void mf::WaylandInputDispatcher::handle_event(std::shared_ptr<MirInputEvent cons
+             });
+     }   break;
+ 
+-    // Keyboard events are sent to the WlSeat via it's KeyboardObserver
++    // A key the shell hands to this surface with miroil::dispatch_input_event().
++    // Only one that the shell makes itself, which has no input device: Mir
++    // gives each key from a device to the focused client through the WlSeat's
++    // KeyboardObserver already (qtmir passes such keys on to Mir as well as to
++    // Qt), so the copy Qt hands back to the surface must not reach the client
++    // a second time. This holds only while qtmir's
++    // WindowManagementPolicy::handle_keyboard_event() returns false, and goes
++    // together with that and with qtmir's filter on the keys MirSurface hands
++    // over (devicekeys.h): were it to return true, keys from devices would
++    // come only this way, and all be dropped here.
++    case mir_input_event_type_key:
++    {
++        if (mir_input_event_get_device_id(event.get()) != 0)
++        {
++            break;
++        }
++        auto const keyboard_event = dynamic_pointer_cast<MirKeyboardEvent const>(event);
++        seat->for_each_listener(wl_surface.value().client, [&](WlKeyboard* keyboard)
++            {
++                keyboard->event(keyboard_event, wl_surface.value());
++            });
++    }   break;
+ 
+     default:
+         break;
+diff --git a/src/server/frontend_wayland/wl_keyboard.cpp b/src/server/frontend_wayland/wl_keyboard.cpp
+index a3e1e19b77..2b32ab2609 100644
+--- a/src/server/frontend_wayland/wl_keyboard.cpp
++++ b/src/server/frontend_wayland/wl_keyboard.cpp
+@@ -23,6 +23,7 @@
+ #include <mir/wayland/client.h>
+ 
+ #include <xkbcommon/xkbcommon.h>
++#include <algorithm>
+ #include <cstring> // memcpy
+ 
+ namespace mf = mir::frontend;
+@@ -40,6 +41,51 @@ void mf::WlKeyboard::handle_event(std::shared_ptr<MirEvent const> const& event)
+     helper->handle_event(event);
+ }
+ 
++void mf::WlKeyboard::event(std::shared_ptr<MirKeyboardEvent const> const& event, WlSurface const& surface)
++{
++    // wl_keyboard.key belongs between enter and leave for a surface: a key for
++    // a surface without the focus is dropped. Focusing the surface is the
++    // shell's job (qtmir activates the window before it hands over a key
++    // press).
++    if (as_nullable_ptr(focused_surface) != &surface)
++    {
++        mir::log_debug("Dropping key, target surface doesn't have keyboard focus");
++        return;
++    }
++
++    // A release goes only after a press sent this way: the press of a key
++    // dropped for want of focus has no release of its own.
++    auto const scan_code = event->scan_code();
++    switch (event->action())
++    {
++    case mir_keyboard_action_down:
++        shell_keys_down.push_back(scan_code);
++        break;
++    case mir_keyboard_action_up:
++        if (auto const pressed = std::find(shell_keys_down.begin(), shell_keys_down.end(), scan_code);
++            pressed != shell_keys_down.end())
++        {
++            shell_keys_down.erase(pressed);
++        }
++        else
++        {
++            mir::log_debug("Dropping key release, its press was not sent");
++            return;
++        }
++        break;
++    default:
++        break;
++    }
++
++    handle_event(event);
++    // A key the shell makes carries no XKB modifiers: the client keeps the
++    // seat's.
++    if (!event->xkb_modifiers())
++    {
++        helper->refresh_modifiers();
++    }
++}
++
+ void mf::WlKeyboard::focus_on(WlSurface* surface)
+ {
+     if (as_nullable_ptr(focused_surface) == surface)
+@@ -47,6 +93,8 @@ void mf::WlKeyboard::focus_on(WlSurface* surface)
+         return;
+     }
+ 
++    shell_keys_down.clear();
++
+     if (focused_surface)
+     {
+         auto const serial = client->next_serial(nullptr);
+diff --git a/src/server/frontend_wayland/wl_keyboard.h b/src/server/frontend_wayland/wl_keyboard.h
+index 8bfcc5286b..c6886604d7 100644
+--- a/src/server/frontend_wayland/wl_keyboard.h
++++ b/src/server/frontend_wayland/wl_keyboard.h
+@@ -19,6 +19,8 @@
+ 
+ #include <mir/wayland/weak.h>
+ 
++#include <vector>
++
+ #include "wayland_wrapper.h"
+ #include "keyboard_helper.h"
+ #include "wl_seat.h"
+@@ -41,11 +43,18 @@ public:
+     WlKeyboard(wl_resource* new_resource, WlSeat& seat);
+ 
+     void handle_event(std::shared_ptr<MirEvent const> const& event);
++    /// A key for \p surface from outside the seat (the shell): sent only while
++    /// \p surface has this keyboard's focus, a release only for a press sent
++    /// this way
++    void event(std::shared_ptr<MirKeyboardEvent const> const& event, WlSurface const& surface);
+     void focus_on(WlSurface* surface);
+ 
+ private:
+     std::shared_ptr<KeyboardHelper> const helper;
+     wayland::Weak<WlSurface> focused_surface;
++    /// Scan codes of the keys event() has sent a press of and no release yet;
++    /// forgotten when the focus moves, as the client lets go of them on leave
++    std::vector<int> shell_keys_down;
+ 
+     /// KeyboardCallbacks overrides
+     /// @{
