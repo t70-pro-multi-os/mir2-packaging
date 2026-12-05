@@ -12,6 +12,7 @@ Description: input/basic_seat: touchscreen positions follow the output scale
  rotation sizes in transformation as well").
 Origin: upstream, https://github.com/canonical/mir/commit/79a46e79b30104e98d9d2c9ea5a73d2b46d307b4
 Origin: upstream, https://github.com/canonical/mir/commit/13a163ccaa1b63ead2e6a21f46592cc1d1478489
+Applied-Upstream: commit:02a52e7db09a5bfdf88c7dfd3f30f4976cc82c37
 Author: Muhammad Asif <thevancedgamer@mentallysanemainliners.org>
 
 Index: mir/src/server/input/basic_seat.cpp
