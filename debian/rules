@@ -114,8 +114,16 @@ MIRAL_RELEASE=$(MIRAL_VERSION_MAJOR).$(MIRAL_VERSION_MINOR).$(MIRAL_VERSION_PATC
 MIRAL_VERSION=$(MIRAL_RELEASE).$(DEB_VERSION)
 
 # TODO: we'll use a symbol file once mir is abi stable
+# The libraries whose symbols and behaviour the patches of this series change:
+# what is built against one of them needs that revision of it or a later one,
+# which the upstream version alone (-V) does not say.
+REVISION_SHLIBS = libmircommon12 libmiroil9 libmirwayland6 libmirserver67 libmirplatform34
+
 override_dh_makeshlibs:
-	dh_makeshlibs -Nlibmiral7 -V -Nmir-test-tools
+	dh_makeshlibs -Nlibmiral7 $(addprefix -N,$(REVISION_SHLIBS)) -V -Nmir-test-tools
+	set -e; for p in $(REVISION_SHLIBS); do \
+		dh_makeshlibs -p$$p -V"$$p (>= $(DEB_VERSION))"; \
+	done
 	dh_makeshlibs -plibmiral7 -V -- -v$(MIRAL_RELEASE)
 
 # Don't try to strip libraries used as test data
