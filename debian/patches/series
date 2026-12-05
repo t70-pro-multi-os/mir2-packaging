@@ -40,3 +40,4 @@
 3004_wayland-keys-from-the-shell-reach-the-focused-client.patch
 4016_wayland-buffer-failing-import-for-want-of-memory-skips-its-frame.patch
 4017_wayland-buffer-transform-belongs-to-its-surface-undone-when-drawn.patch
+4018_wayland-protocol-error-that-ends-a-client-is-logged.patch

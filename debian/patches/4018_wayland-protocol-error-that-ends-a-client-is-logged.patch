@@ -1,0 +1,1521 @@
+Description: Wayland: an error that ends a client is logged
+ A request handler that throws mir::wayland::ProtocolError ends its client
+ with wl_resource_post_error(). Only the client is told why. On the side of
+ the server libwayland prints "error in client communication" and the process
+ id of the client, and nothing says which request of which object was refused.
+ .
+ mir::wayland::post_protocol_error() posts the error and logs, as a warning,
+ the interface and id of the object, the error code, the message and the
+ process id of the client. It takes a ProtocolError, or the resource, code
+ and message. The generated request thunks use it, and so do the two places
+ that complete a wl_surface commit outside a request (a commit that waited
+ for its buffer, 6002) and the error for an shm buffer that cannot be read.
+ mir::wayland::post_no_memory() ends a client for want of memory
+ (wl_client_post_no_memory()) with the same logging: a linux-dmabuf wl_buffer,
+ a server decoration, the key array of a wl_keyboard. The call of the
+ eglstream-kms platform is left as it is. Both post first and then count and
+ log; want of memory for those ends nothing more, and they throw nothing.
+ .
+ A client that reconnects and makes the same error again each time would
+ fill the log. Errors are counted by process id, interface, error code and
+ message (mir::wayland::ClientErrorCounts): the first five of a kind are
+ logged, then every hundredth, each with its count, and errors that differ
+ in any of the four are logged from their first. A process is held to fifty
+ logged lines, so that one whose messages never repeat does not fill the log
+ either. Beyond those, and for what the count of a kind leaves out, the
+ hundredth error of a process since its last logged one is logged whatever
+ it is, and says how many were left out before it: no process goes unheard
+ however long it runs. A process that has made no error for ten minutes
+ starts afresh: it has its fifty lines again, and its kinds are counted from
+ their first again. The 64 kinds and 64 processes made or heard of most
+ recently are kept, the one heard of least recently making room for a new
+ one.
+ .
+ A message is logged as text that writes nothing but itself: the C0 and C1
+ control characters, DEL, and every byte that is not part of a well-formed
+ UTF-8 sequence become '?', and well-formed text in any script is kept. Some
+ messages hold what the client sent. ProtocolError keeps at most the 1022
+ bytes of a message that its buffer holds, whatever length the formatting
+ reports, and an empty message when the formatting fails.
+ .
+ The two functions are in a version node of their own,
+ MIRWAYLAND_2.28T70PRO2: a libmirwayland without them is refused by that
+ name when a library that uses them is loaded.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+---
+diff --git a/include/wayland/mir/wayland/protocol_error.h b/include/wayland/mir/wayland/protocol_error.h
+index a162d589a3..b9f9b369b6 100644
+--- a/include/wayland/mir/wayland/protocol_error.h
++++ b/include/wayland/mir/wayland/protocol_error.h
+@@ -53,6 +53,27 @@ private:
+     uint32_t const error_code;
+ };
+ 
++/**
++ * Ends the client of \a resource with a protocol error (wl_resource_post_error), and logs it:
++ * the interface and id of the object, the error code, the message and the client's process.
++ * The client itself only ever reports that its connection was lost, and libwayland says
++ * nothing of the reason on the server's side.
++ *
++ * A process that keeps reconnecting and making the same error, with the same message, is
++ * logged the first few times and then once in a while, with the count; so is a process
++ * that makes a great many different ones.
++ */
++void post_protocol_error(wl_resource* resource, uint32_t code, char const* message);
++
++/// post_protocol_error() for what a request handler threw
++void post_protocol_error(ProtocolError const& error);
++
++/**
++ * Ends \a client for want of memory (wl_client_post_no_memory), and logs it as
++ * post_protocol_error() does. \a what names what there was no memory for.
++ */
++void post_no_memory(wl_client* client, char const* what);
++
+ void internal_error_processing_request(wl_client* client, char const* method_name);
+ void tried_to_send_unsupported_event(wl_client* client, wl_resource* resource, char const* event, int required_version);
+ }
+diff --git a/src/platform/graphics/linux_dmabuf.cpp b/src/platform/graphics/linux_dmabuf.cpp
+index 85574403cd..991f8ca635 100644
+--- a/src/platform/graphics/linux_dmabuf.cpp
++++ b/src/platform/graphics/linux_dmabuf.cpp
+@@ -850,7 +850,7 @@ private:
+             auto const buffer_resource = wl_resource_create(client->raw_client(), &wl_buffer_interface, 1, 0);
+             if (!buffer_resource)
+             {
+-                wl_client_post_no_memory(client->raw_client());
++                mw::post_no_memory(client->raw_client(), "a wl_buffer of a linux-dmabuf");
+                 return;
+             }
+ 
+diff --git a/src/server/frontend_wayland/server_decoration_manager.cpp b/src/server/frontend_wayland/server_decoration_manager.cpp
+index 663fb20e55..91a549df65 100644
+--- a/src/server/frontend_wayland/server_decoration_manager.cpp
++++ b/src/server/frontend_wayland/server_decoration_manager.cpp
+@@ -219,8 +219,9 @@ void ServerDecorationManager::create(
+ 
+         if (wl_resource_get_client(id))
+         {
+-            wl_client_post_no_memory(
+-                wl_resource_get_client(id));
++            mir::wayland::post_no_memory(
++                wl_resource_get_client(id),
++                "a server decoration");
+         }
+ 
+         wl_resource_destroy(id);
+diff --git a/src/server/frontend_wayland/shm.cpp b/src/server/frontend_wayland/shm.cpp
+index e79d456f4c..e447aefa0f 100644
+--- a/src/server/frontend_wayland/shm.cpp
++++ b/src/server/frontend_wayland/shm.cpp
+@@ -153,7 +153,7 @@ void ErrorNotifyingRWMappableBuffer::notify_access_error() const
+         {
+             if (buffer)
+             {
+-                wl_resource_post_error(
++                mir::wayland::post_protocol_error(
+                     buffer.value().resource,
+                     mir::wayland::Shm::Error::invalid_fd,
+                     "Error accessing SHM buffer");
+diff --git a/src/server/frontend_wayland/wl_keyboard.cpp b/src/server/frontend_wayland/wl_keyboard.cpp
+index 2b32ab2609..7245de05f6 100644
+--- a/src/server/frontend_wayland/wl_keyboard.cpp
++++ b/src/server/frontend_wayland/wl_keyboard.cpp
+@@ -21,6 +21,7 @@
+ #include <mir/log.h>
+ #include <mir/events/keyboard_event.h>
+ #include <mir/wayland/client.h>
++#include <mir/wayland/protocol_error.h>
+ 
+ #include <xkbcommon/xkbcommon.h>
+ #include <algorithm>
+@@ -116,7 +117,7 @@ void mf::WlKeyboard::focus_on(WlSurface* surface)
+ 
+         if (!array_storage)
+         {
+-            wl_resource_post_no_memory(resource);
++            mir::wayland::post_no_memory(wl_resource_get_client(resource), "the pressed keys of a wl_keyboard");
+             BOOST_THROW_EXCEPTION(std::bad_alloc());
+         }
+ 
+diff --git a/src/server/frontend_wayland/wl_surface.cpp b/src/server/frontend_wayland/wl_surface.cpp
+index eed876576f..e5caf5dec9 100644
+--- a/src/server/frontend_wayland/wl_surface.cpp
++++ b/src/server/frontend_wayland/wl_surface.cpp
+@@ -1074,7 +1074,7 @@ void mf::WlSurface::commit()
+                 }
+                 catch (wayland::ProtocolError const& err)
+                 {
+-                    wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++                    wayland::post_protocol_error(err);
+                 }
+                 catch (...)
+                 {
+@@ -1300,7 +1300,7 @@ void mf::WlSurface::complete_held_commit_for_event_loop()
+     }
+     catch (wayland::ProtocolError const& err)
+     {
+-        wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++        wayland::post_protocol_error(err);
+     }
+     catch (...)
+     {
+diff --git a/src/wayland/client_error_counts.h b/src/wayland/client_error_counts.h
+new file mode 100644
+index 0000000000..bb18cab343
+--- /dev/null
++++ b/src/wayland/client_error_counts.h
+@@ -0,0 +1,252 @@
++/*
++ * Copyright (C) 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef MIR_WAYLAND_CLIENT_ERROR_COUNTS_H_
++#define MIR_WAYLAND_CLIENT_ERROR_COUNTS_H_
++
++#include <sys/types.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <iterator>
++#include <list>
++#include <mutex>
++#include <string>
++
++namespace mir
++{
++namespace wayland
++{
++/**
++ * Which of the errors that end clients are logged
++ *
++ * Errors are counted by kind: process, interface, code and message. A client
++ * that reconnects and makes its error again every time comes with the same
++ * four, and such a kind is logged the first few times and then every
++ * hundredth. Errors that differ in any of the four are different kinds, each
++ * logged from its first.
++ *
++ * A process is held to a number of logged lines, so that one whose errors
++ * never repeat does not fill the log either. Beyond that, and for the errors
++ * their kind leaves out, every hundredth error of the process that was not
++ * logged is: no process goes unheard however long it runs, and each line
++ * says how many errors of the process were left out before it. A process
++ * that has made no error for a while starts afresh: it has its lines again,
++ * and its kinds are counted from their first again.
++ *
++ * The kinds and the processes made or heard of most recently are kept; one
++ * not heard of for longest makes room for a new one.
++ */
++class ClientErrorCounts
++{
++public:
++    using Clock = std::chrono::steady_clock;
++
++    struct Logged
++    {
++        /// This error is to be logged
++        bool log;
++        /// How many of its kind the process has made, this one included
++        unsigned long of_kind;
++        /// Errors of the process that were not logged since its last logged one
++        unsigned long left_out;
++    };
++
++    auto count(
++        pid_t pid,
++        std::string const& interface,
++        uint32_t code,
++        std::string const& message,
++        Clock::time_point now = Clock::now()) -> Logged
++    {
++        std::lock_guard lock{mutex};
++
++        auto process = std::find_if(
++            processes.begin(), processes.end(),
++            [&](Process const& p) { return p.pid == pid; });
++        if (process == processes.end())
++        {
++            if (processes.size() == max_processes)
++            {
++                forget_kinds_of(processes.front().pid);
++                processes.pop_front();
++            }
++            processes.push_back(Process{pid, 0, 0, now});
++            process = std::prev(processes.end());
++        }
++        else
++        {
++            if (now - process->last_error >= quiet_time)
++            {
++                process->logged = 0;
++                process->left_out = 0;
++                forget_kinds_of(pid);
++            }
++            // Heard of now: the last to make room
++            processes.splice(processes.end(), processes, process);
++        }
++        process->last_error = now;
++
++        auto kind = std::find_if(
++            kinds.begin(), kinds.end(),
++            [&](Kind const& k)
++            {
++                return k.pid == pid && k.code == code && k.interface == interface && k.message == message;
++            });
++        if (kind == kinds.end())
++        {
++            if (kinds.size() == max_kinds)
++            {
++                kinds.pop_front();
++            }
++            kinds.push_back(Kind{pid, interface, code, message, 0});
++            kind = std::prev(kinds.end());
++        }
++        else
++        {
++            kinds.splice(kinds.end(), kinds, kind);
++        }
++        auto const of_kind = ++kind->count;
++
++        bool const kind_due = of_kind <= kind_logged_in_full || of_kind % then_every == 0;
++        bool const within_lines = process->logged < process_logged_in_full;
++        // The hundredth error since the process was last heard of is logged whatever it is
++        bool const overdue = process->left_out + 1 >= then_every;
++
++        if ((within_lines && kind_due) || overdue)
++        {
++            auto const left_out = process->left_out;
++            process->left_out = 0;
++            ++process->logged;
++            return {true, of_kind, left_out};
++        }
++        ++process->left_out;
++        return {false, of_kind, 0};
++    }
++
++    static constexpr unsigned long kind_logged_in_full{5};
++    static constexpr unsigned long process_logged_in_full{50};
++    static constexpr unsigned long then_every{100};
++    static constexpr std::chrono::minutes quiet_time{10};
++    static constexpr size_t max_kinds{64};
++    static constexpr size_t max_processes{64};
++
++private:
++    struct Kind
++    {
++        pid_t pid;
++        std::string interface;
++        uint32_t code;
++        std::string message;
++        unsigned long count;
++    };
++
++    struct Process
++    {
++        pid_t pid;
++        unsigned long logged;
++        unsigned long left_out;
++        Clock::time_point last_error;
++    };
++
++    void forget_kinds_of(pid_t pid)
++    {
++        kinds.remove_if([pid](Kind const& k) { return k.pid == pid; });
++    }
++
++    std::mutex mutex;
++    // Least recently made or heard of first
++    std::list<Kind> kinds;
++    std::list<Process> processes;
++};
++
++/**
++ * A message of an error that ended a client, as it is logged: some hold what
++ * the client sent (a token, a name), and nothing of that starts a new line or
++ * writes control sequences there. The C0 and C1 control characters, DEL, and
++ * every byte that is not part of a well-formed UTF-8 sequence become '?';
++ * other text, in any script, is kept.
++ */
++inline auto printable(std::string const& text) -> std::string
++{
++    std::string result;
++    result.reserve(text.size());
++    auto const size = text.size();
++    size_t i = 0;
++    while (i < size)
++    {
++        auto const lead = static_cast<unsigned char>(text[i]);
++        // The length of the sequence the byte begins, and the least code point it may encode
++        size_t length = 0;
++        char32_t point = 0;
++        char32_t least = 0;
++        if (lead < 0x80)
++        {
++            length = 1;
++            point = lead;
++        }
++        else if ((lead & 0xe0) == 0xc0)
++        {
++            length = 2;
++            point = lead & 0x1f;
++            least = 0x80;
++        }
++        else if ((lead & 0xf0) == 0xe0)
++        {
++            length = 3;
++            point = lead & 0x0f;
++            least = 0x800;
++        }
++        else if ((lead & 0xf8) == 0xf0)
++        {
++            length = 4;
++            point = lead & 0x07;
++            least = 0x10000;
++        }
++        bool well_formed = length > 0 && i + length <= size;
++        for (size_t j = 1; well_formed && j < length; ++j)
++        {
++            auto const next = static_cast<unsigned char>(text[i + j]);
++            well_formed = (next & 0xc0) == 0x80;
++            point = (point << 6) | (next & 0x3f);
++        }
++        // Not overlong, not a surrogate, not beyond Unicode
++        well_formed = well_formed && point >= least && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff);
++        if (!well_formed)
++        {
++            result += '?';
++            ++i;
++            continue;
++        }
++        bool const control = point < 0x20 || (point >= 0x7f && point < 0xa0);
++        if (control)
++        {
++            result += '?';
++        }
++        else
++        {
++            result.append(text, i, length);
++        }
++        i += length;
++    }
++    return result;
++}
++}
++}
++
++#endif // MIR_WAYLAND_CLIENT_ERROR_COUNTS_H_
+diff --git a/src/wayland/generator/request.cpp b/src/wayland/generator/request.cpp
+index 66b46bed2c..c78b0ac14d 100644
+--- a/src/wayland/generator/request.cpp
++++ b/src/wayland/generator/request.cpp
+@@ -57,7 +57,7 @@ Emitter Request::thunk_impl() const
+             },
+             "catch(ProtocolError const& err)",
+             Block{
+-                {"wl_resource_post_error(err.resource(), err.code(), \"%s\", err.message());"},
++                {"post_protocol_error(err);"},
+             },
+             "catch(...)",
+             Block{
+diff --git a/src/wayland/protocol_error.cpp b/src/wayland/protocol_error.cpp
+index ad9349759a..3986add888 100644
+--- a/src/wayland/protocol_error.cpp
++++ b/src/wayland/protocol_error.cpp
+@@ -16,11 +16,38 @@
+ 
+ #include <mir/wayland/protocol_error.h>
+ #include <mir/log.h>
++#include "client_error_counts.h"
+ 
+ #include <wayland-server-core.h>
+ 
++#include <sys/types.h>
++
++#include <algorithm>
++#include <string>
++
+ namespace mw = mir::wayland;
+ 
++namespace
++{
++mw::ClientErrorCounts client_error_counts;
++
++auto pid_of(wl_client* client) -> pid_t
++{
++    pid_t pid{0};
++    wl_client_get_credentials(client, &pid, nullptr, nullptr);
++    return pid;
++}
++
++auto left_out_note(mw::ClientErrorCounts::Logged const& logged) -> std::string
++{
++    if (logged.left_out == 0)
++    {
++        return {};
++    }
++    return "; " + std::to_string(logged.left_out) + " errors of this process were not logged before it";
++}
++}
++
+ mw::ProtocolError::ProtocolError(
+     wl_resource* source,
+     uint32_t code,
+@@ -34,7 +61,8 @@ mw::ProtocolError::ProtocolError(
+ 
+     va_start(va, fmt);
+     auto const max = sizeof(message) - 1;
+-    auto const len = vsnprintf(message, max, fmt, va);
++    // What vsnprintf returns is the length of the whole message, also when not all of it fitted
++    auto const len = std::clamp(vsnprintf(message, max, fmt, va), 0, static_cast<int>(max) - 1);
+     va_end(va);
+ 
+     error_message = std::string(std::begin(message), std::begin(message) + len);
+@@ -55,6 +83,70 @@ auto mw::ProtocolError::code() const -> uint32_t
+     return error_code;
+ }
+ 
++void mw::post_protocol_error(wl_resource* resource, uint32_t code, char const* message)
++{
++    char const* const interface = wl_resource_get_class(resource);
++    auto const id = wl_resource_get_id(resource);
++    auto const client = wl_resource_get_client(resource);
++
++    wl_resource_post_error(resource, code, "%s", message);
++
++    /* The counting and the line need memory: wanting it ends nothing more,
++     * as the callers (request handlers among them) expect nothing to be thrown
++     */
++    try
++    {
++        auto const pid = pid_of(client);
++        auto const logged = client_error_counts.count(pid, interface, code, message);
++        if (logged.log)
++        {
++            log_warning(
++                "Client (pid %d) ended for a protocol error: %s@%u error %u: %s (number %lu of this kind from this process%s)",
++                static_cast<int>(pid),
++                interface,
++                id,
++                code,
++                mw::printable(message).c_str(),
++                logged.of_kind,
++                left_out_note(logged).c_str());
++        }
++    }
++    catch (...)
++    {
++    }
++}
++
++void mw::post_protocol_error(ProtocolError const& error)
++{
++    post_protocol_error(error.resource(), error.code(), error.message());
++}
++
++void mw::post_no_memory(wl_client* client, char const* what)
++{
++    wl_client_post_no_memory(client);
++
++    // As in post_protocol_error(): what wants memory throws nothing
++    try
++    {
++        auto const pid = pid_of(client);
++        // What the client is told: wl_display's error no_memory
++        uint32_t const no_memory{2};
++        auto const logged = client_error_counts.count(pid, "wl_display", no_memory, what);
++        if (logged.log)
++        {
++            log_warning(
++                "Client (pid %d) ended for want of memory: %s (number %lu of this kind from this process%s)",
++                static_cast<int>(pid),
++                what,
++                logged.of_kind,
++                left_out_note(logged).c_str());
++        }
++    }
++    catch (...)
++    {
++    }
++}
++
+ void mw::internal_error_processing_request(wl_client* client, char const* method_name)
+ {
+     wl_client_post_implementation_error(client, "Mir internal error processing %s request", method_name);
+diff --git a/src/wayland/symbols.map b/src/wayland/symbols.map
+index c5ef39b630..d83e870115 100644
+--- a/src/wayland/symbols.map
++++ b/src/wayland/symbols.map
+@@ -663,3 +663,11 @@ global:
+     mir::wayland::zwp_tablet_pad_v2_interface_data;
+   };
+ } MIRWAYLAND_2.27;
++
++MIRWAYLAND_2.28T70PRO2 {
++global:
++  extern "C++" {
++    mir::wayland::post_protocol_error*;
++    mir::wayland::post_no_memory*;
++  };
++} MIRWAYLAND_2.28T70PRO1;
+diff --git a/tests/acceptance-tests/wayland-generator/expected.cpp b/tests/acceptance-tests/wayland-generator/expected.cpp
+index a550759cc1..d949089635 100644
+--- a/tests/acceptance-tests/wayland-generator/expected.cpp
++++ b/tests/acceptance-tests/wayland-generator/expected.cpp
+@@ -137,7 +137,7 @@ struct mw::Compositor::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -161,7 +161,7 @@ struct mw::Compositor::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -292,7 +292,7 @@ struct mw::ShmPool::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -310,7 +310,7 @@ struct mw::ShmPool::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -327,7 +327,7 @@ struct mw::ShmPool::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -417,7 +417,7 @@ struct mw::Shm::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -609,7 +609,7 @@ struct mw::Buffer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -692,7 +692,7 @@ struct mw::DataOffer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -710,7 +710,7 @@ struct mw::DataOffer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -728,7 +728,7 @@ struct mw::DataOffer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -745,7 +745,7 @@ struct mw::DataOffer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -762,7 +762,7 @@ struct mw::DataOffer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -909,7 +909,7 @@ struct mw::DataSource::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -927,7 +927,7 @@ struct mw::DataSource::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -944,7 +944,7 @@ struct mw::DataSource::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1136,7 +1136,7 @@ struct mw::DataDevice::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1158,7 +1158,7 @@ struct mw::DataDevice::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1176,7 +1176,7 @@ struct mw::DataDevice::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1339,7 +1339,7 @@ struct mw::DataDeviceManager::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1363,7 +1363,7 @@ struct mw::DataDeviceManager::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1500,7 +1500,7 @@ struct mw::Shell::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1621,7 +1621,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1638,7 +1638,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1655,7 +1655,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1672,7 +1672,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1689,7 +1689,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1711,7 +1711,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1728,7 +1728,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1750,7 +1750,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1767,7 +1767,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1784,7 +1784,7 @@ struct mw::ShellSurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1951,7 +1951,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1973,7 +1973,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -1990,7 +1990,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2014,7 +2014,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2036,7 +2036,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2058,7 +2058,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2075,7 +2075,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2092,7 +2092,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2109,7 +2109,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2126,7 +2126,7 @@ struct mw::Surface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2264,7 +2264,7 @@ struct mw::Seat::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2288,7 +2288,7 @@ struct mw::Seat::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2312,7 +2312,7 @@ struct mw::Seat::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2330,7 +2330,7 @@ struct mw::Seat::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2503,7 +2503,7 @@ struct mw::Pointer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2521,7 +2521,7 @@ struct mw::Pointer::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2790,7 +2790,7 @@ struct mw::Keyboard::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -2936,7 +2936,7 @@ struct mw::Touch::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3110,7 +3110,7 @@ struct mw::Output::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3372,7 +3372,7 @@ struct mw::Region::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3389,7 +3389,7 @@ struct mw::Region::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3406,7 +3406,7 @@ struct mw::Region::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3480,7 +3480,7 @@ struct mw::Subcompositor::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3504,7 +3504,7 @@ struct mw::Subcompositor::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3623,7 +3623,7 @@ struct mw::Subsurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3640,7 +3640,7 @@ struct mw::Subsurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3657,7 +3657,7 @@ struct mw::Subsurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3674,7 +3674,7 @@ struct mw::Subsurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3691,7 +3691,7 @@ struct mw::Subsurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+@@ -3708,7 +3708,7 @@ struct mw::Subsurface::Thunks
+         }
+         catch(ProtocolError const& err)
+         {
+-            wl_resource_post_error(err.resource(), err.code(), "%s", err.message());
++            post_protocol_error(err);
+         }
+         catch(...)
+         {
+diff --git a/tests/unit-tests/wayland/CMakeLists.txt b/tests/unit-tests/wayland/CMakeLists.txt
+index 16182fcb7d..6a48e9d238 100644
+--- a/tests/unit-tests/wayland/CMakeLists.txt
++++ b/tests/unit-tests/wayland/CMakeLists.txt
+@@ -1,6 +1,8 @@
+ list(APPEND UNIT_TEST_SOURCES
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_wayland_executor.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_wayland_weak.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_client_error_counts.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_protocol_error.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_lifetime_tracker.cpp
+ )
+ 
+diff --git a/tests/unit-tests/wayland/test_client_error_counts.cpp b/tests/unit-tests/wayland/test_client_error_counts.cpp
+new file mode 100644
+index 0000000000..0edf53b239
+--- /dev/null
++++ b/tests/unit-tests/wayland/test_client_error_counts.cpp
+@@ -0,0 +1,212 @@
++/*
++ * Copyright (C) 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/wayland/client_error_counts.h"
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++using namespace testing;
++using namespace std::chrono_literals;
++namespace mw = mir::wayland;
++
++namespace
++{
++struct ClientErrorCounts : Test
++{
++    // How many of `times` errors of one kind are logged
++    auto logged_of(pid_t pid, std::string const& message, unsigned long times) -> unsigned long
++    {
++        unsigned long logged = 0;
++        for (unsigned long i = 0; i < times; ++i)
++        {
++            if (counts.count(pid, "wp_viewport", 2, message, now).log)
++                ++logged;
++        }
++        return logged;
++    }
++
++    mw::ClientErrorCounts counts;
++    mw::ClientErrorCounts::Clock::time_point now{};
++};
++}
++
++TEST_F(ClientErrorCounts, the_first_of_a_kind_are_logged_and_then_every_hundredth)
++{
++    EXPECT_THAT(logged_of(1, "out of buffer", 5), Eq(5u));
++    EXPECT_THAT(logged_of(1, "out of buffer", 94), Eq(0u));
++    auto const hundredth = counts.count(1, "wp_viewport", 2, "out of buffer", now);
++    EXPECT_TRUE(hundredth.log);
++    EXPECT_THAT(hundredth.of_kind, Eq(100u));
++    EXPECT_THAT(hundredth.left_out, Eq(94u));
++    EXPECT_THAT(logged_of(1, "out of buffer", 900), Eq(9u));
++}
++
++TEST_F(ClientErrorCounts, another_message_interface_code_or_process_is_another_kind)
++{
++    logged_of(1, "out of buffer", 50);
++
++    EXPECT_TRUE(counts.count(1, "wp_viewport", 2, "another message", now).log);
++    EXPECT_TRUE(counts.count(1, "wl_surface", 2, "out of buffer", now).log);
++    EXPECT_TRUE(counts.count(1, "wp_viewport", 3, "out of buffer", now).log);
++    EXPECT_TRUE(counts.count(2, "wp_viewport", 2, "out of buffer", now).log);
++}
++
++TEST_F(ClientErrorCounts, a_process_whose_errors_never_repeat_is_held_to_its_lines)
++{
++    unsigned long logged = 0;
++    for (int i = 0; i < 10000; ++i)
++    {
++        if (counts.count(1, "wp_viewport", 2, "message " + std::to_string(i), now).log)
++            ++logged;
++    }
++    // Its lines, then every hundredth error
++    EXPECT_THAT(logged, Eq(mw::ClientErrorCounts::process_logged_in_full + (10000 - 50) / 100));
++}
++
++TEST_F(ClientErrorCounts, a_process_that_has_used_its_lines_is_still_heard_of_for_a_new_kind)
++{
++    // Ten kinds, five times each: the lines of the process
++    for (int kind = 0; kind < 10; ++kind)
++    {
++        EXPECT_THAT(logged_of(1, "kind " + std::to_string(kind), 5), Eq(5u));
++    }
++
++    // A kind it has not made before, a great many times
++    unsigned long const times = 1000000;
++    EXPECT_THAT(logged_of(1, "a new kind", times), Eq(times / 100));
++}
++
++TEST_F(ClientErrorCounts, every_hundredth_error_left_out_is_logged_whatever_the_counts_of_its_kind)
++{
++    // The lines of the process, used by kinds of their own
++    for (int kind = 0; kind < 50; ++kind)
++    {
++        logged_of(1, "kind " + std::to_string(kind), 1);
++    }
++
++    // Two kinds that take turns: the count of neither decides
++    unsigned long logged = 0;
++    for (int i = 0; i < 3000; ++i)
++    {
++        auto const result = counts.count(1, "wp_viewport", 2, i % 3 ? "first" : "second", now);
++        if (result.log)
++            ++logged;
++    }
++    EXPECT_THAT(logged, Eq(3000u / 100));
++}
++
++TEST_F(ClientErrorCounts, a_logged_error_says_how_many_were_left_out_before_it)
++{
++    logged_of(1, "out of buffer", 5);
++    logged_of(1, "out of buffer", 40);
++
++    auto const other = counts.count(1, "wp_viewport", 2, "another message", now);
++    EXPECT_TRUE(other.log);
++    EXPECT_THAT(other.left_out, Eq(40u));
++    EXPECT_THAT(counts.count(1, "wp_viewport", 2, "a third message", now).left_out, Eq(0u));
++}
++
++TEST_F(ClientErrorCounts, a_process_has_its_lines_again_after_a_quiet_time)
++{
++    for (int i = 0; i < 200; ++i)
++    {
++        counts.count(1, "wp_viewport", 2, "message " + std::to_string(i), now);
++    }
++    EXPECT_FALSE(counts.count(1, "wp_viewport", 2, "one more", now).log);
++
++    now += mw::ClientErrorCounts::quiet_time - 1s;
++    EXPECT_FALSE(counts.count(1, "wp_viewport", 2, "soon after", now).log);
++
++    now += mw::ClientErrorCounts::quiet_time;
++    EXPECT_TRUE(counts.count(1, "wp_viewport", 2, "much later", now).log);
++    EXPECT_TRUE(counts.count(1, "wp_viewport", 2, "and another", now).log);
++}
++
++TEST_F(ClientErrorCounts, after_a_quiet_time_a_kind_is_counted_from_its_first_again)
++{
++    // Logged five times, then left out
++    EXPECT_THAT(logged_of(1, "out of buffer", 7), Eq(5u));
++
++    // The same error, much later
++    now += mw::ClientErrorCounts::quiet_time;
++    auto const again = counts.count(1, "wp_viewport", 2, "out of buffer", now);
++    EXPECT_TRUE(again.log);
++    EXPECT_THAT(again.of_kind, Eq(1u));
++    EXPECT_THAT(again.left_out, Eq(0u));
++    EXPECT_THAT(logged_of(1, "out of buffer", 9), Eq(4u));
++}
++
++TEST_F(ClientErrorCounts, the_kinds_and_processes_heard_of_least_recently_make_room)
++{
++    // Logged five times, then left out
++    EXPECT_THAT(logged_of(1, "out of buffer", 6), Eq(5u));
++
++    // As many other processes as are kept, process 1 among the last heard of
++    for (pid_t pid = 2; pid <= static_cast<pid_t>(mw::ClientErrorCounts::max_processes); ++pid)
++    {
++        counts.count(pid, "wp_viewport", 2, "out of buffer", now);
++    }
++    EXPECT_FALSE(counts.count(1, "wp_viewport", 2, "out of buffer", now).log);
++    counts.count(static_cast<pid_t>(mw::ClientErrorCounts::max_processes) + 1, "wp_viewport", 2, "out of buffer", now);
++
++    // Process 1 and its kind are still known: the error is still left out
++    auto const kept = counts.count(1, "wp_viewport", 2, "out of buffer", now);
++    EXPECT_FALSE(kept.log);
++    EXPECT_THAT(kept.of_kind, Eq(8u));
++}
++
++TEST_F(ClientErrorCounts, processes_are_counted_apart)
++{
++    for (int i = 0; i < 200; ++i)
++    {
++        counts.count(1, "wp_viewport", 2, "message " + std::to_string(i), now);
++    }
++    EXPECT_TRUE(counts.count(2, "wp_viewport", 2, "message 0", now).log);
++}
++
++TEST(ClientErrorText, control_characters_are_replaced_and_the_rest_is_kept)
++{
++    EXPECT_THAT(mw::printable("a\nb\rc\td\x1b[31me\x7f" "f"), Eq("a?b?c?d?[31me?f"));
++    EXPECT_THAT(mw::printable("\xec\xb0\xbd \xec\xa0\x9c\xeb\xaa\xa9 (title)"), Eq("\xec\xb0\xbd \xec\xa0\x9c\xeb\xaa\xa9 (title)"));
++}
++
++TEST(ClientErrorText, c1_control_characters_are_replaced)
++{
++    // NEL and CSI, as UTF-8
++    EXPECT_THAT(mw::printable("a\xc2\x85" "b\xc2\x9b" "31m"), Eq("a?b?31m"));
++    // The first and the last of them, and the character after them
++    EXPECT_THAT(mw::printable("\xc2\x80\xc2\x9f\xc2\xa0"), Eq("??\xc2\xa0"));
++}
++
++TEST(ClientErrorText, bytes_of_no_well_formed_utf8_sequence_are_replaced)
++{
++    // A lone continuation byte (CSI as Latin-1), a sequence cut short, an
++    // overlong slash, a surrogate, a code point beyond Unicode, a byte that
++    // begins nothing
++    EXPECT_THAT(mw::printable("a\x9b" "31m"), Eq("a?31m"));
++    EXPECT_THAT(mw::printable("a\xe2\x82"), Eq("a??"));
++    EXPECT_THAT(mw::printable("\xc0\xaf"), Eq("??"));
++    EXPECT_THAT(mw::printable("\xed\xa0\x80"), Eq("???"));
++    EXPECT_THAT(mw::printable("\xf4\x90\x80\x80"), Eq("????"));
++    EXPECT_THAT(mw::printable("\xff" "a"), Eq("?a"));
++}
++
++TEST(ClientErrorText, well_formed_text_in_any_script_is_kept)
++{
++    std::string const text{"\xc3\xa9t\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 \xec\xb0\xbd"};
++    EXPECT_THAT(mw::printable(text), Eq(text));
++}
+diff --git a/tests/unit-tests/wayland/test_protocol_error.cpp b/tests/unit-tests/wayland/test_protocol_error.cpp
+new file mode 100644
+index 0000000000..e8b65b998c
+--- /dev/null
++++ b/tests/unit-tests/wayland/test_protocol_error.cpp
+@@ -0,0 +1,157 @@
++/*
++ * Copyright (C) 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 or 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <mir/wayland/protocol_error.h>
++#include <mir/logging/logger.h>
++#include <mir/logging/dumb_console_logger.h>
++
++#include <wayland-client.h>
++#include <wayland-server-core.h>
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <mutex>
++#include <string>
++#include <vector>
++
++using namespace testing;
++namespace mw = mir::wayland;
++namespace ml = mir::logging;
++
++TEST(ProtocolError, a_message_longer_than_its_buffer_is_cut_to_what_the_buffer_holds)
++{
++    std::string const long_text(100000, 'x');
++    mw::ProtocolError const error{nullptr, 1, "%s", long_text.c_str()};
++    EXPECT_THAT(std::string{error.message()}, Eq(std::string(1022, 'x')));
++}
++
++TEST(ProtocolError, a_message_that_cannot_be_formatted_is_empty)
++{
++    // A wide character the C locale has no multibyte form for: vsnprintf() fails
++    wchar_t const wide[] = {0x100, 0};
++    mw::ProtocolError const error{nullptr, 1, "%ls", wide};
++    EXPECT_THAT(error.message(), StrEq(""));
++}
++
++namespace
++{
++class CapturingLogger : public ml::Logger
++{
++public:
++    void log(ml::Severity severity, std::string const& message, std::string const&) override
++    {
++        std::lock_guard lock{mutex};
++        if (severity == ml::Severity::warning)
++            lines.push_back(message);
++    }
++
++    auto warnings() -> std::vector<std::string>
++    {
++        std::lock_guard lock{mutex};
++        return lines;
++    }
++
++private:
++    std::mutex mutex;
++    std::vector<std::string> lines;
++};
++
++/* A wl_display with one client connected through a socket pair, and the
++ * client's wl_registry on the server's side
++ */
++struct PostedProtocolError : Test
++{
++    PostedProtocolError()
++    {
++        ml::set_logger(logger);
++        int fds[2];
++        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0)
++        {
++            client = wl_client_create(display, fds[0]);
++            client_display = wl_display_connect_to_fd(fds[1]);
++        }
++        if (client && client_display)
++        {
++            auto const registry = wl_display_get_registry(client_display);
++            wl_display_flush(client_display);
++            wl_event_loop_dispatch(wl_display_get_event_loop(display), 1000);
++            registry_resource = wl_client_get_object(client, wl_proxy_get_id(reinterpret_cast<wl_proxy*>(registry)));
++        }
++    }
++
++    ~PostedProtocolError()
++    {
++        ml::set_logger(std::make_shared<ml::DumbConsoleLogger>());
++        if (client_display)
++            wl_display_disconnect(client_display);
++        wl_display_destroy_clients(display);
++        wl_display_destroy(display);
++    }
++
++    // What the client is told, once the server has sent what it has
++    void receive()
++    {
++        wl_display_flush_clients(display);
++        wl_display_dispatch(client_display);
++    }
++
++    std::shared_ptr<CapturingLogger> const logger{std::make_shared<CapturingLogger>()};
++    wl_display* const display{wl_display_create()};
++    wl_client* client{nullptr};
++    wl_display* client_display{nullptr};
++    wl_resource* registry_resource{nullptr};
++};
++}
++
++TEST_F(PostedProtocolError, the_client_is_told_and_a_line_names_the_object_the_code_and_the_process)
++{
++    ASSERT_THAT(registry_resource, NotNull());
++
++    mw::post_protocol_error(registry_resource, 3, "a buffer of 3x5\nat scale 2");
++
++    receive();
++    wl_interface const* interface{nullptr};
++    uint32_t id{0};
++    EXPECT_THAT(wl_display_get_error(client_display), Eq(EPROTO));
++    EXPECT_THAT(wl_display_get_protocol_error(client_display, &interface, &id), Eq(3u));
++    EXPECT_THAT(interface ? interface->name : "", StrEq("wl_registry"));
++    EXPECT_THAT(id, Eq(wl_resource_get_id(registry_resource)));
++
++    auto const lines = logger->warnings();
++    ASSERT_THAT(lines.size(), Eq(1u));
++    EXPECT_THAT(lines[0], HasSubstr("Client (pid " + std::to_string(getpid()) + ")"));
++    EXPECT_THAT(lines[0], HasSubstr("wl_registry@" + std::to_string(id) + " error 3"));
++    // The message as one line: its newline is replaced
++    EXPECT_THAT(lines[0], HasSubstr(": a buffer of 3x5?at scale 2 ("));
++}
++
++TEST_F(PostedProtocolError, want_of_memory_is_told_and_logged)
++{
++    ASSERT_THAT(client_display, NotNull());
++
++    mw::post_no_memory(client, "a test");
++
++    receive();
++    EXPECT_THAT(wl_display_get_error(client_display), Eq(ENOMEM));
++    auto const lines = logger->warnings();
++    ASSERT_THAT(lines.size(), Eq(1u));
++    EXPECT_THAT(lines[0], HasSubstr("ended for want of memory: a test"));
++}
