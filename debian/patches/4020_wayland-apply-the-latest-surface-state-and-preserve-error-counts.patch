@@ -1,0 +1,348 @@
+Description: Apply the latest surface state and preserve error counts
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+---
+diff --git a/src/server/frontend_wayland/wl_subcompositor.cpp b/src/server/frontend_wayland/wl_subcompositor.cpp
+index 7c69d7369f..2f6e7a72ca 100644
+--- a/src/server/frontend_wayland/wl_subcompositor.cpp
++++ b/src/server/frontend_wayland/wl_subcompositor.cpp
+@@ -242,6 +242,7 @@ void mf::WlSubsurface::commit(WlSurfaceState const& state)
+         cached_state = WlSurfaceState();
+ 
+     cached_state.value().update_from(state);
++    surface->discard_unchanged_surface_data(cached_state.value());
+ 
+     if (cached_state.value().buffer)
+     {
+diff --git a/src/server/frontend_wayland/wl_subcompositor.h b/src/server/frontend_wayland/wl_subcompositor.h
+index 9f00c7aeb7..4509355bcc 100644
+--- a/src/server/frontend_wayland/wl_subcompositor.h
++++ b/src/server/frontend_wayland/wl_subcompositor.h
+@@ -61,6 +61,7 @@ public:
+ 
+     auto total_offset() const -> geometry::Displacement override;
+     auto synchronized() const -> bool override;
++    bool has_cached_state() const override { return static_cast<bool>(cached_state); }
+     auto scene_surface() const -> std::optional<std::shared_ptr<scene::Surface>> override;
+ 
+     void parent_has_committed();
+diff --git a/src/server/frontend_wayland/wl_surface.cpp b/src/server/frontend_wayland/wl_surface.cpp
+index e5caf5dec9..4f6fab3215 100644
+--- a/src/server/frontend_wayland/wl_surface.cpp
++++ b/src/server/frontend_wayland/wl_surface.cpp
+@@ -235,16 +235,24 @@ mf::WlSurface::~WlSurface()
+         buffer_ready_source = nullptr;
+     }
+ 
++    // Return the unused buffer even if tearing down the surface fails.
++    if (pending_context)
++    {
++        try
++        {
++            pending_context->release.signal();
++        }
++        catch (...)
++        {
++            log_warning("Failed to signal the release point of a destroyed Wayland surface");
++        }
++    }
++
+     // We can't use a function try block as we want to access `client`:
+     // "Before any catch clauses of a function-try-block on a destructor are entered,
+     // all bases and non-variant members have already been destroyed."
+     try
+     {
+-        // The buffer of that commit, never used, goes back to the client
+-        if (pending_context)
+-        {
+-            pending_context->release.signal();
+-        }
+         // Destroy the buffer stream first, as surface_destroyed() may throw
+         session->destroy_buffer_stream(stream);
+         role->surface_destroyed();
+@@ -747,6 +755,16 @@ void mf::WlSurface::defer_frame_callbacks(CallbackList const& list)
+     );
+ }
+ 
++void mf::WlSurface::discard_unchanged_surface_data(WlSurfaceState& state) const
++{
++    if (state.offset && *state.offset == offset_)
++        state.offset = std::nullopt;
++
++    // Checking identical vectors avoids work without normalising equivalent regions.
++    if (state.input_shape && *state.input_shape == input_shape)
++        state.input_shape = std::nullopt;
++}
++
+ void mf::WlSurface::commit(WlSurfaceState const& state)
+ {
+     if (state.offset)
+@@ -946,26 +964,6 @@ void mf::WlSurface::commit()
+         }
+     }
+ 
+-    /* An offset or input shape set back to the one applied changes nothing
+-     * and is left out, which saves an update. Not while an earlier commit is
+-     * still to be applied (one that waits for its acquire point or for the
+-     * client's GPU, or the cached commit of a synchronised subsurface): this
+-     * commit's value takes the place of that commit's, which would otherwise
+-     * stay.
+-     */
+-    bool const earlier_commit_unapplied = pending_context || held_commit || synchronized();
+-    if (!earlier_commit_unapplied)
+-    {
+-        if (pending.offset && *pending.offset == offset_)
+-            pending.offset = std::nullopt;
+-
+-        // The same input shape could be represented by the same rectangles in a different order, or even
+-        // different rectangles. We don't check for that, however, because it would only cause an unnecessary
+-        // update and not do any real harm. Checking for identical vectors should cover most cases.
+-        if (pending.input_shape && *pending.input_shape == input_shape)
+-            pending.input_shape = std::nullopt;
+-    }
+-
+     auto const [acquire_syncpoint, release_syncpoint] = [&]() -> std::pair<std::optional<SyncPoint>, std::optional<SyncPoint>>
+         {
+             if (sync_timeline && sync_timeline.value().timeline_set())
+@@ -1358,8 +1356,12 @@ void mf::WlSurface::complete_commit(WlSurface* surf)
+     }
+ 
+     // order is important
+-    auto const state = std::move(surf->pending);
++    auto state = std::move(surf->pending);
+     surf->pending = WlSurfaceState();
++
++    // A cached role must merge the latest state before comparing with what is applied.
++    if (!surf->role->has_cached_state())
++        surf->discard_unchanged_surface_data(state);
+     surf->role->commit(state);
+ 
+     if (surf->scene_surface_created_callbacks.size())
+diff --git a/src/server/frontend_wayland/wl_surface.h b/src/server/frontend_wayland/wl_surface.h
+index 29f1d74b44..3b4ebd72f0 100644
+--- a/src/server/frontend_wayland/wl_surface.h
++++ b/src/server/frontend_wayland/wl_surface.h
+@@ -174,6 +174,7 @@ public:
+     void populate_surface_data(std::vector<shell::StreamSpecification>& buffer_streams,
+                                std::vector<mir::geometry::Rectangle>& input_shape_accumulator,
+                                geometry::Displacement const& parent_offset) const;
++    void discard_unchanged_surface_data(WlSurfaceState& state) const;
+     void commit(WlSurfaceState const& state);
+     /**
+      * Applies a commit held back for the client's GPU now, ready or not.
+diff --git a/src/server/frontend_wayland/wl_surface_role.h b/src/server/frontend_wayland/wl_surface_role.h
+index 593fcd78eb..17bfbff8d8 100644
+--- a/src/server/frontend_wayland/wl_surface_role.h
++++ b/src/server/frontend_wayland/wl_surface_role.h
+@@ -39,6 +39,7 @@ class WlSurfaceRole
+ {
+ public:
+     virtual bool synchronized() const { return false; }
++    virtual bool has_cached_state() const { return false; }
+     virtual auto total_offset() const -> geometry::Displacement { return {}; }
+     virtual auto scene_surface() const -> std::optional<std::shared_ptr<scene::Surface>> = 0;
+     virtual void refresh_surface_data_now() = 0;
+diff --git a/src/wayland/client_error_counts.h b/src/wayland/client_error_counts.h
+index bb18cab343..0f56d2ad03 100644
+--- a/src/wayland/client_error_counts.h
++++ b/src/wayland/client_error_counts.h
+@@ -94,7 +94,6 @@ public:
+             if (now - process->last_error >= quiet_time)
+             {
+                 process->logged = 0;
+-                process->left_out = 0;
+                 forget_kinds_of(pid);
+             }
+             // Heard of now: the last to make room
+@@ -178,9 +177,9 @@ private:
+ /**
+  * A message of an error that ended a client, as it is logged: some hold what
+  * the client sent (a token, a name), and nothing of that starts a new line or
+- * writes control sequences there. The C0 and C1 control characters, DEL, and
+- * every byte that is not part of a well-formed UTF-8 sequence become '?';
+- * other text, in any script, is kept.
++ * writes control sequences there. C0 and C1 controls, DEL, line and paragraph
++ * separators, bidirectional controls, and malformed UTF-8 bytes become '?'.
++ * Other text, in any script, is kept.
+  */
+ inline auto printable(std::string const& text) -> std::string
+ {
+@@ -234,7 +233,10 @@ inline auto printable(std::string const& text) -> std::string
+             continue;
+         }
+         bool const control = point < 0x20 || (point >= 0x7f && point < 0xa0);
+-        if (control)
++        bool const separator = point == 0x2028 || point == 0x2029;
++        bool const bidi_control = point == 0x061c || point == 0x200e || point == 0x200f ||
++            (point >= 0x202a && point <= 0x202e) || (point >= 0x2066 && point <= 0x2069);
++        if (control || separator || bidi_control)
+         {
+             result += '?';
+         }
+diff --git a/tests/miral/wayland_commit_state.cpp b/tests/miral/wayland_commit_state.cpp
+index bff72f7d29..0759ab330d 100644
+--- a/tests/miral/wayland_commit_state.cpp
++++ b/tests/miral/wayland_commit_state.cpp
+@@ -113,6 +113,7 @@ struct FakeSyncobj
+             close(wait.fd);
+         waits.clear();
+         refused.clear();
++        signalled.clear();
+         refuse_next = false;
+         reached = 0;
+     }
+@@ -141,6 +142,18 @@ struct FakeSyncobj
+         return 0;
+     }
+ 
++    void signal(uint64_t const* points, uint32_t count)
++    {
++        std::lock_guard lock{mutex};
++        signalled.insert(points, points + count);
++    }
++
++    bool was_signalled(uint64_t point)
++    {
++        std::lock_guard lock{mutex};
++        return signalled.count(point) != 0;
++    }
++
+     // wl_event_loop_add_fd()
+     auto refuses(int fd) -> bool
+     {
+@@ -158,6 +171,7 @@ private:
+     std::mutex mutex;
+     std::vector<Wait> waits;
+     std::set<int> refused;
++    std::set<uint64_t> signalled;
+     bool refuse_next{false};
+     uint64_t reached{0};
+ };
+@@ -169,8 +183,9 @@ extern "C" int drmSyncobjEventfd(int, uint32_t, uint64_t point, int ev_fd, uint3
+     return FakeSyncobj::instance().wake_at(point, ev_fd);
+ }
+ 
+-extern "C" int drmSyncobjTimelineSignal(int, uint32_t const*, uint64_t*, uint32_t)
++extern "C" int drmSyncobjTimelineSignal(int, uint32_t const*, uint64_t* points, uint32_t count)
+ {
++    FakeSyncobj::instance().signal(points, count);
+     return 0;
+ }
+ 
+@@ -529,6 +544,7 @@ TEST_F(WaylandCommitState, a_surface_destroyed_while_its_commit_waits_is_not_app
+                 return client.error();
+             }),
+         Eq(no_error));
++    EXPECT_TRUE(FakeSyncobj::instance().was_signalled(2));
+ }
+ 
+ TEST_F(WaylandCommitState, an_offset_set_back_while_a_commit_waits_takes_the_place_of_the_waiting_ones)
+@@ -597,3 +613,31 @@ TEST_F(WaylandCommitState, an_offset_set_back_in_a_cached_commit_takes_the_place
+         Eq(no_error));
+     EXPECT_THAT(at, Eq(std::make_optional(geom::Displacement{0, 0})));
+ }
++
++TEST_F(WaylandCommitState, an_offset_set_back_after_set_desync_takes_the_place_of_the_cached_one)
++{
++    std::optional<geom::Displacement> at;
++    EXPECT_THAT(
++        as_client([&](Client& client)
++            {
++                auto const parent = wl_compositor_create_surface(client.compositor);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent);
++                auto const buffer = client.make_buffer(20, 20);
++                client.map_as_window(parent, client.make_buffer(80, 40));
++
++                // Cache an offset, then replace it with the applied offset in desynchronised mode.
++                wl_subsurface_set_position(subsurface, 10, 10);
++                wl_surface_attach(surface, buffer, 0, 0);
++                wl_surface_commit(surface);
++                wl_subsurface_set_desync(subsurface);
++                wl_subsurface_set_position(subsurface, 0, 0);
++                wl_surface_commit(surface);
++
++                auto const result = client.error();
++                at = drawn_at({80, 40}, {20, 20});
++                return result;
++            }),
++        Eq(no_error));
++    EXPECT_THAT(at, Eq(std::make_optional(geom::Displacement{0, 0})));
++}
+diff --git a/tests/unit-tests/wayland/test_client_error_counts.cpp b/tests/unit-tests/wayland/test_client_error_counts.cpp
+index 0edf53b239..07ba38090c 100644
+--- a/tests/unit-tests/wayland/test_client_error_counts.cpp
++++ b/tests/unit-tests/wayland/test_client_error_counts.cpp
+@@ -146,7 +146,7 @@ TEST_F(ClientErrorCounts, after_a_quiet_time_a_kind_is_counted_from_its_first_ag
+     auto const again = counts.count(1, "wp_viewport", 2, "out of buffer", now);
+     EXPECT_TRUE(again.log);
+     EXPECT_THAT(again.of_kind, Eq(1u));
+-    EXPECT_THAT(again.left_out, Eq(0u));
++    EXPECT_THAT(again.left_out, Eq(2u));
+     EXPECT_THAT(logged_of(1, "out of buffer", 9), Eq(4u));
+ }
+ 
+@@ -169,6 +169,18 @@ TEST_F(ClientErrorCounts, the_kinds_and_processes_heard_of_least_recently_make_r
+     EXPECT_THAT(kept.of_kind, Eq(8u));
+ }
+ 
++TEST_F(ClientErrorCounts, a_kind_heard_of_recently_is_kept_when_new_kinds_arrive)
++{
++    EXPECT_THAT(logged_of(1, "out of buffer", 6), Eq(5u));
++
++    for (size_t i = 0; i < mw::ClientErrorCounts::max_kinds; ++i)
++    {
++        counts.count(1, "wp_viewport", 2, "message " + std::to_string(i), now);
++        auto const kept = counts.count(1, "wp_viewport", 2, "out of buffer", now);
++        EXPECT_THAT(kept.of_kind, Eq(7u + i));
++    }
++}
++
+ TEST_F(ClientErrorCounts, processes_are_counted_apart)
+ {
+     for (int i = 0; i < 200; ++i)
+@@ -192,6 +204,14 @@ TEST(ClientErrorText, c1_control_characters_are_replaced)
+     EXPECT_THAT(mw::printable("\xc2\x80\xc2\x9f\xc2\xa0"), Eq("??\xc2\xa0"));
+ }
+ 
++TEST(ClientErrorText, separators_and_bidirectional_controls_are_replaced)
++{
++    EXPECT_THAT(mw::printable("a\xe2\x80\xa8" "b\xe2\x80\xa9" "c"), Eq("a?b?c"));
++    EXPECT_THAT(mw::printable("\xd8\x9c\xe2\x80\x8e\xe2\x80\x8f"), Eq("???"));
++    EXPECT_THAT(mw::printable("\xe2\x80\xae" "a\xe2\x80\xac"), Eq("?a?"));
++    EXPECT_THAT(mw::printable("\xe2\x81\xa7" "a\xe2\x81\xa9"), Eq("?a?"));
++}
++
+ TEST(ClientErrorText, bytes_of_no_well_formed_utf8_sequence_are_replaced)
+ {
+     // A lone continuation byte (CSI as Latin-1), a sequence cut short, an
+diff --git a/tests/unit-tests/wayland/test_protocol_error.cpp b/tests/unit-tests/wayland/test_protocol_error.cpp
+index e8b65b998c..151f45dcf0 100644
+--- a/tests/unit-tests/wayland/test_protocol_error.cpp
++++ b/tests/unit-tests/wayland/test_protocol_error.cpp
+@@ -90,7 +90,7 @@ struct PostedProtocolError : Test
+         }
+         if (client && client_display)
+         {
+-            auto const registry = wl_display_get_registry(client_display);
++            registry = wl_display_get_registry(client_display);
+             wl_display_flush(client_display);
+             wl_event_loop_dispatch(wl_display_get_event_loop(display), 1000);
+             registry_resource = wl_client_get_object(client, wl_proxy_get_id(reinterpret_cast<wl_proxy*>(registry)));
+@@ -100,6 +100,8 @@ struct PostedProtocolError : Test
+     ~PostedProtocolError()
+     {
+         ml::set_logger(std::make_shared<ml::DumbConsoleLogger>());
++        if (registry)
++            wl_registry_destroy(registry);
+         if (client_display)
+             wl_display_disconnect(client_display);
+         wl_display_destroy_clients(display);
+@@ -117,6 +119,7 @@ struct PostedProtocolError : Test
+     wl_display* const display{wl_display_create()};
+     wl_client* client{nullptr};
+     wl_display* client_display{nullptr};
++    wl_registry* registry{nullptr};
+     wl_resource* registry_resource{nullptr};
+ };
+ }
