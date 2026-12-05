@@ -1,3 +1,49 @@
+mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro14) resolute; urgency=medium
+
+  * debian/patches/4017: a buffer transform of a wl_surface is undone when
+    its buffer is drawn, for all eight transforms. A wp_viewport source
+    rectangle is taken in surface coordinates (after the transform and the
+    scale), checked against the buffer as the surface shows it and mapped
+    into the buffer as it is stored; a client that turned a buffer that is
+    not square and named all of its surface was ended with out_of_buffer.
+    A quarter turn swaps the width and height of the surface. The viewport
+    is double-buffered: a commit applies the source and destination it was
+    made with, also when it is applied later (a synchronised subsurface, a
+    commit that waits for its buffer). A commit that waits for a
+    linux-drm-syncobj acquire point keeps the surface state the client asks
+    for meanwhile for its next commit, is applied at once if it cannot be
+    waited for, and is dropped, its buffer given back, if its surface is
+    destroyed; an offset or input region set back to the applied value takes
+    the place of a waiting or cached commit's; a commit that attaches no
+    buffer leaves the surface without one. The transform goes with the
+    buffer of each wl_surface to its renderable (Renderable::orientation(),
+    mirror_mode()), not to the scene surface of the window, where the
+    transform of a subsurface turned the whole window; the input region of
+    the window is in the coordinates it is drawn in. compositor::Stream and
+    the BufferStream interfaces keep their virtual functions and size, so
+    that a libmiral7 built before this revision runs with this
+    libmirserver67; BufferStream::Submission grows at its end. The GL
+    renderer undoes the transform with the texture coordinates and samples a
+    texture whose rows are the other way up at the opposite rows, also in
+    the part a viewport shows; a turned or mirrored buffer is not handed to
+    the display as it is stored.
+  * debian/patches/4018: an error that ends a client (a protocol error, an
+    shm buffer that cannot be read, want of memory) is logged with the
+    interface and id of the object, the error code, the message (control
+    characters and what is not well-formed UTF-8 replaced) and the process
+    id of the client. Of a process that repeats the same error with the same
+    message, the first five are logged and then every hundredth; a process
+    is held to fifty lines, past which every hundredth of its errors since
+    its last logged one is logged, and after ten minutes without an error it
+    starts afresh. The logging functions are in the version node
+    MIRWAYLAND_2.28T70PRO2.
+  * debian/rules: packages built against libmircommon12, libmiroil9,
+    libmirwayland6, libmirplatform34 and libmirserver67 depend on this
+    version of them or later, not on any 2.28.0: their symbols and what they
+    do change between the revisions of this series.
+
+ -- lexia lim <limlexia@gmail.com>  Sat, 05 Dec 2026 21:08:29 +0900
+
 mir (2.28.0-2ubports1+0~20261127142639.7+ubports26.04.1~1.gbpbb509f+t70pro13) resolute; urgency=medium
 
   * debian/patches/3004: a key that the shell hands to a surface with
