@@ -1,5 +1,5 @@
 Description: atomic-kms: the framebuffer a display sink starts with covers the mode
- What 2013 does for gbm-kms, for the display platform that protected video
+ What 4019 does for gbm-kms, for the display platform that protected video
  needs (two planes in one atomic commit). A new display sink whose CRTC does
  not have the target mode clears the screen with a CPU framebuffer of the
  sink's area. The area is in logical pixels: on a scaled output (qtmir: 1.75
