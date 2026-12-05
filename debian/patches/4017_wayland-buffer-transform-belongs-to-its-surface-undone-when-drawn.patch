@@ -1,0 +1,2926 @@
+Description: Wayland: a buffer transform belongs to its wl_surface and is undone when drawn
+ wl_surface.set_buffer_transform says what the client did to the content of
+ its buffer: mirrored it left to right (the flipped values), then turned it
+ counter-clockwise by 90, 180 or 270 degrees. The surface is the buffer with
+ that undone: turned by 90 or 270 degrees, a buffer of 1920x1080 is a
+ surface of 1080x1920. Android layers that Waydroid hands over as they are
+ (a video decoder's or a camera's frames while the display is turned) come
+ with one.
+ .
+ wp_viewport: the source rectangle is in surface coordinates, after the
+ buffer transform and the buffer scale. mir::frontend::resolve_viewport()
+ checks it against the buffer as the surface shows it, width and height
+ swapped by a quarter turn, and maps it into the buffer as it is stored, for
+ all eight transforms; out_of_buffer is for a source that is not within the
+ surface. It was compared with the stored buffer, so a client that turned a
+ buffer that is not square and named all of its surface was ended. Without a
+ destination the surface has the size of the source rectangle, which must be
+ integral (bad_size), and without a viewport that of the transformed buffer
+ divided by the scale.
+ .
+ The source and destination are double-buffered state of the wl_surface. A
+ wl_surface.commit takes them as they are then (ViewportParams in
+ WlSurfaceState), and they apply with the buffer, transform and scale of that
+ commit when it is applied: at once, with the commit of the parent for a
+ synchronised subsurface, or when the buffer is ready for a commit that waits
+ for it (6002, an acquire point). They were read from the wp_viewport object
+ when a commit was applied, so a commit applied late was resolved with what
+ the client had set for its next one, and a source rectangle that fits only
+ the next buffer or transform ended the client. A destroyed viewport takes
+ its crop and scaling away at the next commit. A commit made while the
+ viewport was there and applied after its destruction has its error, if it
+ has one, reported on the wl_surface, with the code of the viewport's error.
+ .
+ A commit that waits for a linux-drm-syncobj acquire point has its surface
+ state (WlSurfaceState) put aside, as a commit held for the GPU of the client
+ has (6002): the surface state the client asks for while it waits is that of
+ its next commit, and is not applied with the waiting one when its buffer is
+ ready. Role state and the order of subsurfaces asked for meanwhile are not
+ put aside and take effect with the waiting commit; of an
+ xdg_surface.set_window_geometry, the size is role state and the offset
+ surface state. A commit that takes the place of a waiting one takes over
+ what that one committed. An offset or input region set back to the value
+ applied is kept while an earlier commit is still to be applied (one that
+ waits, or the cached commit of a synchronised subsurface), so that it takes
+ the place of that commit's; it was left out as no change. A commit whose
+ acquire point cannot be waited for (no event source for it) is applied at
+ once. A surface destroyed while its commit waits drops the wait, and the
+ buffer of that commit goes back to its client (its release point). A commit
+ that attaches no buffer leaves the surface without one: a later commit that
+ only changes the viewport, transform or scale submits nothing and has no
+ buffer to be checked against.
+ .
+ The transform goes with the buffer. compositor::Stream::submit_buffer() has
+ a form that takes the orientation and mirror mode,
+ compositor::BufferStream::Submission gives them, and the renderable of a
+ surface has those of the submission of its stream. The new form is not a
+ virtual function, so compositor::Stream and the two BufferStream interfaces
+ keep their virtual functions and size for what derives from them outside
+ libmirserver (libmiral's stream). BufferStream::Submission gains its two at
+ its end: a class derived from it, such as the test doubles of
+ mirtest-internal-dev, has to be built again; libmiral and qtmir have none.
+ Each wl_surface of a window, the main one and every
+ subsurface, so has a transform of its own. It was set on the window's scene
+ surface (Surface::set_orientation(), set_mirror_mode()), where the transform
+ of any subsurface turned every renderable of the window and the input region
+ with it. The Wayland frontend no longer sets those: the window is drawn
+ upright at its logical size, which is what its input region is in. A commit
+ that changes only the transform submits the buffer again, as before; while a
+ buffer that failed to import is skipped (4016), the new transform waits for
+ the next buffer with the viewport and the scale, where 4016 had the
+ orientation and mirror mode apply at once.
+ .
+ Renderable::src_bounds() stays a part of the buffer as it is stored, and
+ Renderable::orientation() and mirror_mode() say how it lies there. Mir's GL
+ renderer undoes the transform with the texture coordinates
+ (mir::gl::tessellate_renderable_into_rectangle() gives each corner of the
+ screen rectangle the corner of the source that is shown there), in the
+ renderable's screen position as it is. It used to turn and mirror the
+ rectangle about its centre, for a logical size that was not swapped. A
+ texture whose rows are the other way up (Layout::TopRowFirst) is sampled at
+ the opposite row for every corner, which holds for the part of the buffer a
+ viewport shows and for a transformed buffer as well; the rectangle was
+ mirrored top to bottom, which showed the opposite rows of a cropped buffer.
+ Renderer::tessellate(), which a renderer may override, and the helper say
+ so. A shell that draws renderables itself (qtmir) has to do the same.
+ .
+ A renderable with a buffer transform is not offered to the display as a
+ display element (DisplaySink::overlay()), which shows a buffer as it is
+ stored; it is drawn.
+ .
+ Tests: with MIR_TEST_STUB_DRM_SYNCOBJ in the environment the stub graphics
+ platform's rendering provider takes any fd for a DRM syncobj timeline, so
+ that linux-drm-syncobj-v1 is offered without a DRM device; miral-test stands
+ in for libdrm's syncobj functions and decides when a point is reached.
+Author: lexia lim <limlexia@gmail.com>
+Forwarded: no
+---
+diff --git a/include/platform/mir/gl/tessellation_helpers.h b/include/platform/mir/gl/tessellation_helpers.h
+index ca46909f0b..2e6f63c758 100644
+--- a/include/platform/mir/gl/tessellation_helpers.h
++++ b/include/platform/mir/gl/tessellation_helpers.h
+@@ -25,6 +25,15 @@ namespace graphics { class Renderable; }
+ namespace gl
+ {
+ 
++/**
++ * The renderable's screen position less \p offset, as a rectangle of 4
++ * vertices. Its texture coordinates are the part of the buffer the
++ * renderable shows (src_bounds()), with the buffer transform undone: each
++ * corner of the rectangle samples the corner of that part that is shown
++ * there once the content is turned back by orientation() and mirrored back
++ * by mirror_mode(). They are for a texture of Texture::Layout::GL: a
++ * renderer samples a TopRowFirst texture at the opposite row (1 - v).
++ */
+ Primitive tessellate_renderable_into_rectangle(
+     graphics::Renderable const& renderable, geometry::Displacement const& offset);
+ 
+diff --git a/include/platform/mir/renderers/gl/renderer.h b/include/platform/mir/renderers/gl/renderer.h
+index 6773d8cfc4..8595fe7333 100644
+--- a/include/platform/mir/renderers/gl/renderer.h
++++ b/include/platform/mir/renderers/gl/renderer.h
+@@ -84,6 +84,13 @@ protected:
+      * However you can override its behaviour to tessellate more finely and
+      * deform freely for effects like wobbly windows.
+      *
++     * The texture coordinates of the primitives undo the renderable's buffer
++     * transform (orientation() and mirror_mode(), as
++     * gl::tessellate_renderable_into_rectangle() does): the renderer draws
++     * the vertices where they are, and turns or mirrors nothing itself. For
++     * a texture whose rows are the other way up (Texture::Layout::TopRowFirst)
++     * the renderer then samples every vertex at its opposite row (1 - v).
++     *
+      * \param [in,out] primitives The list of rendering primitives to be
+      *                            grown and/or modified.
+      * \param [in]     renderable The renderable surface being tessellated.
+diff --git a/src/include/server/mir/compositor/buffer_stream.h b/src/include/server/mir/compositor/buffer_stream.h
+index a2ad9f5dbc..8e05482575 100644
+--- a/src/include/server/mir/compositor/buffer_stream.h
++++ b/src/include/server/mir/compositor/buffer_stream.h
+@@ -69,6 +69,17 @@ public:
+          * Pixel format
+          */
+         virtual auto pixel_format() const -> graphics::DRMFormat = 0;
++
++        /**
++         * The transform the client applied to the content of the buffer:
++         * mirrored as mirror_mode() says, then turned counter-clockwise by
++         * orientation(). Whoever draws the buffer undoes it.
++         *
++         * The last virtual functions of the class: those before them are
++         * where they were.
++         */
++        virtual auto orientation() const -> MirOrientation = 0;
++        virtual auto mirror_mode() const -> MirMirrorMode = 0;
+     };
+ };
+ 
+diff --git a/src/include/server/mir/compositor/stream.h b/src/include/server/mir/compositor/stream.h
+index 347b671db9..694b669c75 100644
+--- a/src/include/server/mir/compositor/stream.h
++++ b/src/include/server/mir/compositor/stream.h
+@@ -42,6 +42,24 @@ public:
+         std::shared_ptr<graphics::Buffer> const& buffer,
+         geometry::Size dest_size,
+         geometry::RectangleD src_bounds) override;
++    /**
++     * submit_buffer() for a buffer whose content its client has transformed
++     * (wl_surface.set_buffer_transform): mirrored as \p mirror_mode says, then
++     * turned counter-clockwise by \p orientation. \p src_bounds is a part of
++     * the buffer as it is stored; shown, it fills \p dest_size with the
++     * transform undone. The three argument form is this with a buffer that is
++     * neither turned nor mirrored.
++     *
++     * Not a virtual function: the virtual functions of this class and of the
++     * interfaces it implements are as they were, and so is its size, for
++     * what derives from it outside this library.
++     */
++    void submit_buffer(
++        std::shared_ptr<graphics::Buffer> const& buffer,
++        geometry::Size dest_size,
++        geometry::RectangleD src_bounds,
++        MirOrientation orientation,
++        MirMirrorMode mirror_mode);
+     void set_frame_posted_callback(
+         std::function<void(geometry::Size const&)> const& callback) override;
+     auto next_submission_for_compositor(void const* user_id) -> std::shared_ptr<Submission> override;
+diff --git a/src/platform/gl/tessellation_helpers.cpp b/src/platform/gl/tessellation_helpers.cpp
+index 587a1d5338..7d271c690e 100644
+--- a/src/platform/gl/tessellation_helpers.cpp
++++ b/src/platform/gl/tessellation_helpers.cpp
+@@ -17,6 +17,9 @@
+ #include <mir/graphics/renderable.h>
+ #include <mir/graphics/buffer.h>
+ 
++#include <array>
++#include <utility>
++
+ namespace mg = mir::graphics;
+ namespace mgl = mir::gl;
+ namespace geom = mir::geometry;
+@@ -61,10 +64,53 @@ mgl::Primitive mgl::tessellate_renderable_into_rectangle(
+     auto const [tex_top, tex_bottom, tex_left, tex_right] =
+         tex_coords_from_rect(renderable.buffer()->size(), renderable.src_bounds());
+ 
++    /* The corners of the sampled part of the buffer, as they are stored, and
++     * the screen corner each one is drawn at. The client mirrored its content
++     * left to right (mirror mode horizontal) and then turned it
++     * counter-clockwise (orientation); drawing undoes that, so the rectangle
++     * on screen shows the content upright.
++     */
++    struct TexCoord { GLfloat u; GLfloat v; };
++    TexCoord const tex_top_left{tex_left, tex_top};
++    TexCoord const tex_top_right{tex_right, tex_top};
++    TexCoord const tex_bottom_left{tex_left, tex_bottom};
++    TexCoord const tex_bottom_right{tex_right, tex_bottom};
++
++    // What is sampled at the screen's top left, top right, bottom left and bottom right
++    std::array<TexCoord, 4> at{tex_top_left, tex_top_right, tex_bottom_left, tex_bottom_right};
++    switch (renderable.orientation())
++    {
++    case mir_orientation_normal:
++        break;
++    case mir_orientation_left:
++        at = {tex_bottom_left, tex_top_left, tex_bottom_right, tex_top_right};
++        break;
++    case mir_orientation_inverted:
++        at = {tex_bottom_right, tex_bottom_left, tex_top_right, tex_top_left};
++        break;
++    case mir_orientation_right:
++        at = {tex_top_right, tex_bottom_right, tex_top_left, tex_bottom_left};
++        break;
++    }
++    switch (renderable.mirror_mode())
++    {
++    case mir_mirror_mode_none:
++        break;
++    case mir_mirror_mode_horizontal:
++        // The mirroring came first, so it is undone last: on the screen's own left and right
++        std::swap(at[0], at[1]);
++        std::swap(at[2], at[3]);
++        break;
++    case mir_mirror_mode_vertical:
++        std::swap(at[0], at[2]);
++        std::swap(at[1], at[3]);
++        break;
++    }
++
+     auto& vertices = rectangle.vertices;
+-    vertices[0] = {{left,  top,    0.0f}, {tex_left, tex_top}};
+-    vertices[1] = {{left,  bottom, 0.0f}, {tex_left, tex_bottom}};
+-    vertices[2] = {{right, top,    0.0f}, {tex_right, tex_top}};
+-    vertices[3] = {{right, bottom, 0.0f}, {tex_right, tex_bottom}};
++    vertices[0] = {{left,  top,    0.0f}, {at[0].u, at[0].v}};
++    vertices[1] = {{left,  bottom, 0.0f}, {at[2].u, at[2].v}};
++    vertices[2] = {{right, top,    0.0f}, {at[1].u, at[1].v}};
++    vertices[3] = {{right, bottom, 0.0f}, {at[3].u, at[3].v}};
+     return rectangle;
+ }
+diff --git a/src/platform/renderers/gl/renderer.cpp b/src/platform/renderers/gl/renderer.cpp
+index 205d55a9e8..1e406ea572 100644
+--- a/src/platform/renderers/gl/renderer.cpp
++++ b/src/platform/renderers/gl/renderer.cpp
+@@ -766,48 +766,21 @@ void mrg::Renderer::draw(mg::Renderable const& renderable) const
+                       rect.size.height.round_to<GLfloat>() / 2.0f;
+     glUniform2f(prog->centre_uniform, centrex, centrey);
+ 
+-    // Wayland surfaces may specify an orientation that matches the output
+-    // orientation. However, the surface is already rotated by the output's
+-    // orientation when we render it. To solve this, we need to unrotate the
+-    // surface using the inverse of its transform so that it appears upright.
+-    //
+-    // The inverse transformation is applied around the center of the rotated
+-    // buffer (e.g. if we have a 500x100 buffer that is rotated to the left,
+-    // then the renderable's dimensions will be 100x500 so we're rotating around
+-    // [50, 250]). Applying the inverse transformation unrotates the buffer,
+-    // but it fails to place it at the right position. Hence, we also need to
+-    // provid the "oriented centre" which represents the new centre after rotation.
+-    auto const orientation = renderable.orientation();
+-    if (orientation == mir_orientation_left || orientation == mir_orientation_right)
+-    {
+-        centrex = rect.top_left.x.round_to<GLfloat>() +
+-                        rect.size.height.round_to<GLfloat>() / 2.0f;
+-        centrey = rect.top_left.y.round_to<GLfloat>() +
+-                        rect.size.width.round_to<GLfloat>() / 2.0f;
+-    }
++    /* A buffer its client turned or mirrored (Renderable::orientation(),
++     * mirror_mode()) is drawn upright by the texture coordinates
++     * tessellate() gives each corner of the rectangle: the rectangle itself,
++     * the renderable's screen position, is where the upright content goes.
++     * Nothing is turned here.
++     */
+     glUniform2f(prog->oriented_centre, centrex, centrey);
+ 
+-    auto orientation_transform = glm::mat4(mg::inverse_transformation(orientation));
++    auto const orientation_transform = glm::mat4(1.0f);
+     glUniformMatrix4fv(prog->orientation_transform_uniform,
+         1,
+         GL_FALSE,
+         glm::value_ptr(orientation_transform));
+ 
+-    auto const mirror_mode = renderable.mirror_mode();
+-    glm::mat4 transform = renderable.transformation()
+-        * glm::mat4(mg::transformation(mirror_mode)); // Unflip the buffer
+-    if (texture->layout() == mg::gl::Texture::Layout::TopRowFirst)
+-    {
+-        // GL textures have (0,0) at bottom-left rather than top-left
+-        // We have to invert this texture to get it the way up GL expects.
+-        transform *= glm::mat4{
+-            1.0, 0.0, 0.0, 0.0,
+-            0.0, -1.0, 0.0, 0.0,
+-            0.0, 0.0, 1.0, 0.0,
+-            0.0, 0.0, 0.0, 1.0
+-        };
+-    }
+-
++    glm::mat4 transform = renderable.transformation();
+     glUniformMatrix4fv(prog->transform_uniform, 1, GL_FALSE,
+                        glm::value_ptr(transform));
+ 
+@@ -819,6 +792,21 @@ void mrg::Renderer::draw(mg::Renderable const& renderable) const
+ 
+     primitives.clear();
+     tessellate(primitives, renderable);
++    if (texture->layout() == mg::gl::Texture::Layout::TopRowFirst)
++    {
++        /* The rows of this texture are the other way up from those of the
++         * texture coordinates: each row is sampled at its opposite. That
++         * is so for the part of the buffer the renderable shows, and for
++         * how the buffer's transform lays it in the rectangle.
++         */
++        for (auto& primitive : primitives)
++        {
++            for (int i = 0; i < primitive.nvertices; ++i)
++            {
++                primitive.vertices[i].texcoord[1] = 1.0f - primitive.vertices[i].texcoord[1];
++            }
++        }
++    }
+ 
+     // if we fail to load the texture, we need to carry on (part of lp:1629275)
+     try
+diff --git a/src/server/compositor/default_display_buffer_compositor.cpp b/src/server/compositor/default_display_buffer_compositor.cpp
+index 9e16c35a91..604722bd62 100644
+--- a/src/server/compositor/default_display_buffer_compositor.cpp
++++ b/src/server/compositor/default_display_buffer_compositor.cpp
+@@ -88,6 +88,13 @@ bool mc::DefaultDisplayBufferCompositor::composite(mc::SceneElementSequence&& sc
+ 
+     for (auto const& renderable : renderable_list)
+     {
++        // A display element is shown as its buffer is stored: one the client
++        // turned or mirrored has to be drawn
++        if (renderable->orientation() != mir_orientation_normal ||
++            renderable->mirror_mode() != mir_mirror_mode_none)
++        {
++            break;
++        }
+         auto fb = fb_adaptor->buffer_to_framebuffer(renderable->buffer());
+         if (!fb)
+         {
+diff --git a/src/server/compositor/multi_monitor_arbiter.cpp b/src/server/compositor/multi_monitor_arbiter.cpp
+index c5e73723cf..42aef2c712 100644
+--- a/src/server/compositor/multi_monitor_arbiter.cpp
++++ b/src/server/compositor/multi_monitor_arbiter.cpp
+@@ -35,6 +35,8 @@ struct mc::MultiMonitorArbiter::Submission
+     std::shared_ptr<mg::Buffer> buffer;
+     geom::Size output_size;
+     geom::RectangleD source_sample;
++    MirOrientation orientation;
++    MirMirrorMode mirror_mode;
+ };
+ 
+ namespace
+@@ -70,6 +72,16 @@ public:
+     {
+         return mg::DRMFormat::from_mir_format(submission->buffer->pixel_format());
+     }
++
++    auto orientation() const -> MirOrientation override
++    {
++        return submission->orientation;
++    }
++
++    auto mirror_mode() const -> MirMirrorMode override
++    {
++        return submission->mirror_mode;
++    }
+ private:
+     std::shared_ptr<mc::MultiMonitorArbiter::Submission> submission;
+     std::function<void()> on_claimed;
+@@ -126,9 +138,12 @@ auto mc::MultiMonitorArbiter::compositor_acquire(compositor::CompositorID id)
+ void mc::MultiMonitorArbiter::submit_buffer(
+     std::shared_ptr<mg::Buffer> buffer,
+     geom::Size output_size,
+-    geom::RectangleD source)
++    geom::RectangleD source,
++    MirOrientation orientation,
++    MirMirrorMode mirror_mode)
+ {
+-    state.lock()->next_submission = std::make_shared<Submission>(std::move(buffer), output_size, source);
++    state.lock()->next_submission =
++        std::make_shared<Submission>(std::move(buffer), output_size, source, orientation, mirror_mode);
+ }
+ 
+ 
+diff --git a/src/server/compositor/multi_monitor_arbiter.h b/src/server/compositor/multi_monitor_arbiter.h
+index 4c677bf1c8..e930c619de 100644
+--- a/src/server/compositor/multi_monitor_arbiter.h
++++ b/src/server/compositor/multi_monitor_arbiter.h
+@@ -79,7 +79,9 @@ public:
+     void submit_buffer(
+         std::shared_ptr<graphics::Buffer> buffer,
+         geometry::Size output_size,
+-        geometry::RectangleD source_sample);
++        geometry::RectangleD source_sample,
++        MirOrientation orientation = mir_orientation_normal,
++        MirMirrorMode mirror_mode = mir_mirror_mode_none);
+ 
+     struct Submission;
+ private:
+diff --git a/src/server/compositor/stream.cpp b/src/server/compositor/stream.cpp
+index 933f7587d4..e52d121cbf 100644
+--- a/src/server/compositor/stream.cpp
++++ b/src/server/compositor/stream.cpp
+@@ -37,11 +37,21 @@ void mc::Stream::submit_buffer(
+     std::shared_ptr<mg::Buffer> const& buffer,
+     geom::Size dst_size,
+     geom::RectangleD src_bounds)
++{
++    submit_buffer(buffer, dst_size, src_bounds, mir_orientation_normal, mir_mirror_mode_none);
++}
++
++void mc::Stream::submit_buffer(
++    std::shared_ptr<mg::Buffer> const& buffer,
++    geom::Size dst_size,
++    geom::RectangleD src_bounds,
++    MirOrientation orientation,
++    MirMirrorMode mirror_mode)
+ {
+     if (!buffer)
+         BOOST_THROW_EXCEPTION(std::invalid_argument("cannot submit null buffer"));
+ 
+-    arbiter->submit_buffer(buffer, dst_size, src_bounds);
++    arbiter->submit_buffer(buffer, dst_size, src_bounds, orientation, mirror_mode);
+     first_frame_posted = true;
+     {
+         (*frame_callback.lock())(buffer->size());
+diff --git a/src/server/frontend_wayland/wl_surface.cpp b/src/server/frontend_wayland/wl_surface.cpp
+index d599ce7b50..eed876576f 100644
+--- a/src/server/frontend_wayland/wl_surface.cpp
++++ b/src/server/frontend_wayland/wl_surface.cpp
+@@ -39,6 +39,7 @@
+ #include <mir/scene/session.h>
+ #include <mir/frontend/wayland.h>
+ #include <mir/compositor/buffer_stream.h>
++#include <mir/compositor/stream.h>
+ #include <mir/executor.h>
+ #include <mir/graphics/graphic_buffer_allocator.h>
+ #include <mir/scene/surface.h>
+@@ -73,6 +74,10 @@ struct mf::WlSurface::PendingBufferState
+     WlSurface* surf;
+     Fd eventfd;
+     mf::SyncPoint release;
++    /* What the commit that waits has committed. The surface's pending state
++     * is the client's next commit meanwhile.
++     */
++    WlSurfaceState state;
+ };
+ 
+ struct mf::WlSurface::HeldCommit
+@@ -185,6 +190,9 @@ void mf::WlSurfaceState::update_from(WlSurfaceState const& source)
+     if (source.viewport)
+         viewport = source.viewport;
+ 
++    if (source.viewport_params)
++        viewport_params = source.viewport_params;
++
+     if (source.surface_data_invalidated)
+         surface_data_invalidated = true;
+ 
+@@ -207,6 +215,7 @@ mf::WlSurface::WlSurface(
+     : Surface(new_resource, Version<6>()),
+         session{client->client_session()},
+         stream{session->create_buffer_stream({{}, mir_pixel_format_invalid, graphics::BufferUsage::undefined})},
++        transform_stream{dynamic_cast<compositor::Stream*>(stream.get())},
+         allocator{allocator},
+         wayland_executor{wayland_executor},
+         frame_callback_executor{frame_callback_executor},
+@@ -217,11 +226,25 @@ mf::WlSurface::WlSurface(
+ 
+ mf::WlSurface::~WlSurface()
+ {
++    /* A commit still waiting for its acquire point is not applied: the event
++     * source that would apply it goes, as the state it points at does.
++     */
++    if (buffer_ready_source)
++    {
++        wl_event_source_remove(buffer_ready_source);
++        buffer_ready_source = nullptr;
++    }
++
+     // We can't use a function try block as we want to access `client`:
+     // "Before any catch clauses of a function-try-block on a destructor are entered,
+     // all bases and non-variant members have already been destroyed."
+     try
+     {
++        // The buffer of that commit, never used, goes back to the client
++        if (pending_context)
++        {
++            pending_context->release.signal();
++        }
+         // Destroy the buffer stream first, as surface_destroyed() may throw
+         session->destroy_buffer_stream(stream);
+         role->surface_destroyed();
+@@ -740,23 +763,36 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+         viewport = std::move(state.viewport);
+     }
+ 
++    bool viewport_changed = false;
++    if (state.viewport_params && state.viewport_params.value() != viewport_params)
++    {
++        viewport_params = state.viewport_params.value();
++        viewport_changed = true;
++    }
++
+     bool needs_buffer_submission =
+         state.scale ||                                               // If the scale has changed, or...
+         state.viewport ||                                            // ...we've added a viewport, or...
+         state.orientation ||                                         // ...we've changed orientation, or...
+         state.mirror_mode ||                                         // ...we've change mirror mode, or...
+-        (viewport && viewport.value().changed_since_last_resolve()); // ...the viewport has changed...
++        viewport_changed;                                            // ...this commit's viewport differs...
+                                                                      // ...then we'll need to submit a new frame, even if the client hasn't
+                                                                      // attached a new buffer.
+ 
++    /* The buffer transform belongs to this wl_surface and goes with its
++     * buffer (submit_buffer() below): that of a subsurface is not that of
++     * its window. The scene surface is given none. It is drawn upright at
++     * its logical size, and its input region is in those coordinates.
++     */
++    if (state.orientation)
++        buffer_orientation = state.orientation.value();
++    if (state.mirror_mode)
++        buffer_mirror_mode = state.mirror_mode.value();
++
+     if (role)
+     {
+         if (auto const scene_surface = role->scene_surface())
+         {
+-            if (state.orientation)
+-                scene_surface.value()->set_orientation(state.orientation.value());
+-            if (state.mirror_mode)
+-                scene_surface.value()->set_mirror_mode(state.mirror_mode.value());
+             if (state.opaque_region)
+                 scene_surface.value()->set_opaque_region(state.opaque_region.value());
+         }
+@@ -781,8 +817,11 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+         else if (!weak_buffer)
+         {
+             // TODO: unmap surface, and unmap all subsurfaces
+-            // (buffer_import_skipped stays: the viewport and scale of a
+-            // skipped commit wait for the next buffer that imports)
++            // (buffer_import_skipped stays: the viewport, buffer transform
++            // and scale of a skipped commit wait for the next buffer that imports)
++            // The surface has no content: a later commit that only changes
++            // the viewport, transform or scale has no buffer to apply them to
++            current_buffer = nullptr;
+             buffer_size_ = std::nullopt;
+             send_frame_callbacks(frame_callbacks);
+         }
+@@ -845,18 +884,34 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+         geom::Size logical_size;
+         geom::RectangleD src_sample;
+ 
+-        if (viewport)
++        /* The viewport, the transform and the scale of this commit with its
++         * buffer. Without a viewport: all of the buffer, and a quarter turn
++         * swaps the width and height of the surface. An error is reported
++         * on the viewport or, when the viewport is gone by now, on the
++         * surface with the viewport's error code: a commit made while the
++         * viewport was there and applied after its destruction (a
++         * synchronised subsurface's, one that waited for its buffer) can
++         * meet one.
++         */
++        std::tie(src_sample, logical_size) = resolve_viewport(
++            viewport ? viewport.value().resource : resource,
++            viewport_params.source,
++            viewport_params.destination,
++            scale,
++            current_buffer->size(),
++            buffer_orientation,
++            buffer_mirror_mode);
++
++        if (transform_stream)
+         {
+-            std::tie(src_sample, logical_size) = viewport.value().resolve_viewport(scale, current_buffer->size());
++            transform_stream->submit_buffer(
++                current_buffer, logical_size, src_sample, buffer_orientation, buffer_mirror_mode);
+         }
+         else
+         {
+-            src_sample = geom::RectangleD{{0, 0}, current_buffer->size()};
+-            logical_size = current_buffer->size() / scale;
++            stream->submit_buffer(current_buffer, logical_size, src_sample);
+         }
+ 
+-        stream->submit_buffer(current_buffer, logical_size, src_sample);
+-
+         if (std::make_optional(logical_size) != buffer_size_)
+         {
+             state.invalidate_surface_data(); // input shape needs to be recalculated for the new size
+@@ -873,14 +928,43 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+ 
+ void mf::WlSurface::commit()
+ {
+-    if (pending.offset && *pending.offset == offset_)
+-        pending.offset = std::nullopt;
++    /* wp_viewport's source and destination are double-buffered state of
++     * this surface: this commit has them as they are now, however much
++     * later it is applied.
++     */
++    if (viewport_requested)
++    {
++        if (requested_viewport)
++        {
++            pending.viewport_params = requested_viewport.value().params();
++        }
++        else
++        {
++            // Destroyed: the crop and the scaling go with this commit
++            pending.viewport_params = ViewportParams{};
++            viewport_requested = false;
++        }
++    }
+ 
+-    // The same input shape could be represented by the same rectangles in a different order, or even
+-    // different rectangles. We don't check for that, however, because it would only cause an unnecessary
+-    // update and not do any real harm. Checking for identical vectors should cover most cases.
+-    if (pending.input_shape && *pending.input_shape == input_shape)
+-        pending.input_shape = std::nullopt;
++    /* An offset or input shape set back to the one applied changes nothing
++     * and is left out, which saves an update. Not while an earlier commit is
++     * still to be applied (one that waits for its acquire point or for the
++     * client's GPU, or the cached commit of a synchronised subsurface): this
++     * commit's value takes the place of that commit's, which would otherwise
++     * stay.
++     */
++    bool const earlier_commit_unapplied = pending_context || held_commit || synchronized();
++    if (!earlier_commit_unapplied)
++    {
++        if (pending.offset && *pending.offset == offset_)
++            pending.offset = std::nullopt;
++
++        // The same input shape could be represented by the same rectangles in a different order, or even
++        // different rectangles. We don't check for that, however, because it would only cause an unnecessary
++        // update and not do any real harm. Checking for identical vectors should cover most cases.
++        if (pending.input_shape && *pending.input_shape == input_shape)
++            pending.input_shape = std::nullopt;
++    }
+ 
+     auto const [acquire_syncpoint, release_syncpoint] = [&]() -> std::pair<std::optional<SyncPoint>, std::optional<SyncPoint>>
+         {
+@@ -900,6 +984,19 @@ void mf::WlSurface::commit()
+         wl_event_source_remove(buffer_ready_source);
+         // ...and the client is now free to reuse it
+         pending_context->release.signal();
++        /* What it committed and this commit does not replace goes with this
++         * commit, as a subsurface's cache takes a newer commit; update_from()
++         * leaves out the opaque region and the surface specification, which
++         * are merged here.
++         */
++        auto merged = std::move(pending_context->state);
++        merged.update_from(pending);
++        if (pending.opaque_region)
++        {
++            merged.opaque_region = pending.opaque_region;
++        }
++        merged.surface_spec.update_from(pending.surface_spec);
++        pending = std::move(merged);
+         // Now clean up our context handling.
+         pending_context.reset();
+         buffer_ready_source = nullptr;
+@@ -942,10 +1039,17 @@ void mf::WlSurface::commit()
+                 "Timeline acquire sync point set, but no buffer committed"};
+         }
+ 
++        /* The surface state of this commit is put aside: the surface state
++         * the client asks for while the commit waits is its next commit's.
++         * Role state and the order of subsurfaces are not put aside (see
++         * complete_held_commit()).
++         */
+         pending_context = std::make_unique<PendingBufferState>(PendingBufferState{
+             this,
+             acquire_syncpoint->to_eventfd(),
+-            *release_syncpoint});
++            *release_syncpoint,
++            std::move(pending)});
++        pending = WlSurfaceState();
+ 
+         wl_event_loop_fd_func_t handle_buffer_ready =
+             [](int /*fd*/, uint32_t /*mask*/, void* data)
+@@ -956,8 +1060,14 @@ void mf::WlSurface::commit()
+                  */
+                 auto& state = *static_cast<PendingBufferState*>(data);
+ 
+-                state.surf->pending.release_fence = state.release;
++                state.state.release_fence = state.release;
+ 
++                /* The commit that waited is applied with its surface state;
++                 * the surface state the client has asked for since stays
++                 * pending for its next commit.
++                 */
++                auto newer = std::move(state.surf->pending);
++                state.surf->pending = std::move(state.state);
+                 try
+                 {
+                     complete_commit(state.surf);
+@@ -970,6 +1080,7 @@ void mf::WlSurface::commit()
+                 {
+                     wayland::internal_error_processing_request(state.surf->client->raw_client(), "Surface::commit()");
+                 }
++                state.surf->pending = std::move(newer);
+ 
+                 wl_event_source_remove(state.surf->buffer_ready_source);
+                 state.surf->buffer_ready_source = nullptr;
+@@ -988,6 +1099,18 @@ void mf::WlSurface::commit()
+             WL_EVENT_READABLE,
+             handle_buffer_ready,
+             pending_context.get());
++        if (!buffer_ready_source)
++        {
++            /* Nothing would wake us: the commit is applied now, without
++             * waiting for its acquire point, as a commit held for the
++             * client's GPU is when it cannot be waited for. Nothing has been
++             * asked for since it was put aside.
++             */
++            pending = std::move(pending_context->state);
++            pending.release_fence = pending_context->release;
++            pending_context.reset();
++            complete_commit(this);
++        }
+     }
+     else if (!hold_for_client_gpu(std::move(superseded)))
+     {
+@@ -1194,9 +1317,13 @@ void mf::WlSurface::complete_held_commit()
+     }
+ 
+     /* The surface state the client has asked for since the held commit
+-     * stays pending for its next commit. Role state (such as a window's
+-     * geometry) and the order of subsurfaces asked for meanwhile are not
+-     * part of it: they take effect with the held commit.
++     * (WlSurfaceState: the buffer, its transform and scale, the viewport,
++     * the offset, the input and opaque regions, frame callbacks) stays
++     * pending for its next commit. Role state and the order of subsurfaces
++     * asked for meanwhile are not part of it: they take effect with the held
++     * commit. Of an xdg_surface.set_window_geometry made meanwhile, the size
++     * is role state and goes with the held commit, and the offset is surface
++     * state and goes with the next one.
+      */
+     auto newer = std::move(pending);
+     pending = std::move(held->state);
+@@ -1306,6 +1433,8 @@ void mf::WlSurface::associate_viewport(wayland::Weak<Viewport> viewport)
+         BOOST_THROW_EXCEPTION((std::logic_error{"Cannot associate a viewport to a window with an existing viewport"}));
+     }
+     pending.viewport = viewport;
++    requested_viewport = viewport;
++    viewport_requested = true;
+ }
+ 
+ void mf::WlSurface::associate_sync_timeline(wayland::Weak<SyncTimeline> timeline)
+diff --git a/src/server/frontend_wayland/wl_surface.h b/src/server/frontend_wayland/wl_surface.h
+index 63a7969e47..29f1d74b44 100644
+--- a/src/server/frontend_wayland/wl_surface.h
++++ b/src/server/frontend_wayland/wl_surface.h
+@@ -19,6 +19,7 @@
+ 
+ #include <chrono>
+ #include <system_error>
++#include "wp_viewporter.h"
+ #include "fractional_scale_v1.h"
+ #include <mir/geometry/forward.h>
+ #include "wayland_wrapper.h"
+@@ -59,6 +60,7 @@ struct StreamSpecification;
+ namespace compositor
+ {
+ class BufferStream;
++class Stream;
+ }
+ namespace frontend
+ {
+@@ -103,6 +105,13 @@ struct WlSurfaceState
+     std::optional<MirMirrorMode> mirror_mode;
+     std::vector<wayland::Weak<Callback>> frame_callbacks;
+     wayland::Weak<Viewport> viewport;
++    /* What the surface's wp_viewport said when the client committed: taken at
++     * every wl_surface.commit of a surface that has, or had, a viewport. A
++     * commit that is applied later (a synchronised subsurface's, one that
++     * waits for its buffer) applies these, not what the client has set for
++     * its next commit meanwhile.
++     */
++    std::optional<ViewportParams> viewport_params;
+ 
+     std::optional<SyncPoint> release_fence;
+ 
+@@ -208,6 +217,9 @@ public:
+ 
+     std::shared_ptr<scene::Session> const session;
+     std::shared_ptr<compositor::BufferStream> const stream;
++    // stream, if it takes a buffer transform with a buffer (the session's
++    // streams do); null otherwise
++    compositor::Stream* const transform_stream;
+ 
+     static WlSurface* from(wl_resource* resource);
+ 
+@@ -306,6 +318,16 @@ private:
+     std::optional<std::list<WlSubsurface*>> pending_surface_order;
+     geometry::Displacement offset_;
+     float scale{1};
++    // The wp_viewport source and destination, as committed (none without a viewport)
++    ViewportParams viewport_params;
++    // The surface's wp_viewport as the client's requests have it: where a
++    // commit takes its viewport state from. viewport_requested stays set
++    // until the commit after the viewport is destroyed has taken its absence.
++    wayland::Weak<Viewport> requested_viewport;
++    bool viewport_requested{false};
++    // wl_surface.set_buffer_transform, as committed
++    MirOrientation buffer_orientation{mir_orientation_normal};
++    MirMirrorMode buffer_mirror_mode{mir_mirror_mode_none};
+     std::optional<geometry::Size> buffer_size_;
+ 
+     using CallbackList = std::vector<wayland::Weak<WlSurfaceState::Callback>>;
+diff --git a/src/server/frontend_wayland/wp_viewporter.cpp b/src/server/frontend_wayland/wp_viewporter.cpp
+index c1b60b044f..e6bd4c16f7 100644
+--- a/src/server/frontend_wayland/wp_viewporter.cpp
++++ b/src/server/frontend_wayland/wp_viewporter.cpp
+@@ -21,6 +21,9 @@
+ #include <mir/wayland/weak.h>
+ #include "wl_surface.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <limits>
+ #include <utility>
+ 
+ namespace mf = mir::frontend;
+@@ -77,9 +80,9 @@ mf::Viewport::~Viewport()
+ {
+ }
+ 
+-auto mf::Viewport::changed_since_last_resolve() -> bool
++auto mf::Viewport::params() const -> ViewportParams
+ {
+-    return viewport_changed;
++    return {source, destination};
+ }
+ 
+ namespace
+@@ -104,45 +107,120 @@ auto as_int_size_if_exact(geom::SizeD size) -> std::optional<geom::Size>
+     }
+     return {};
+ }
++
++struct BufferPoint
++{
++    double x;
++    double y;
++};
++
++/* Where the point (x, y) of a surface of width × height is in its buffer. All in buffer pixels:
++ * the surface before its scale, the buffer as it is stored.
++ */
++auto surface_to_buffer(
++    double x,
++    double y,
++    double width,
++    double height,
++    MirOrientation orientation,
++    MirMirrorMode mirror_mode) -> BufferPoint
++{
++    // Mirrored top to bottom is mirrored left to right and turned half way round
++    if (mirror_mode == mir_mirror_mode_vertical)
++    {
++        mirror_mode = mir_mirror_mode_horizontal;
++        switch (orientation)
++        {
++        case mir_orientation_normal:   orientation = mir_orientation_inverted; break;
++        case mir_orientation_left:     orientation = mir_orientation_right; break;
++        case mir_orientation_inverted: orientation = mir_orientation_normal; break;
++        case mir_orientation_right:    orientation = mir_orientation_left; break;
++        }
++    }
++
++    // The client mirrored its content first...
++    if (mirror_mode == mir_mirror_mode_horizontal)
++    {
++        x = width - x;
++    }
++
++    // ...and then turned it counter-clockwise
++    switch (orientation)
++    {
++    case mir_orientation_left:
++        return {y, width - x};
++    case mir_orientation_inverted:
++        return {width - x, height - y};
++    case mir_orientation_right:
++        return {height - y, x};
++    case mir_orientation_normal:
++        break;
++    }
++    return {x, y};
++}
++}
++
++auto mf::transformed_buffer_size(geom::Size buffer_size, MirOrientation orientation) -> geom::Size
++{
++    if (orientation == mir_orientation_left || orientation == mir_orientation_right)
++    {
++        return {buffer_size.height.as_int(), buffer_size.width.as_int()};
++    }
++    return buffer_size;
+ }
+ 
+-auto mf::Viewport::resolve_viewport(int32_t scale, geom::Size buffer_size) const
+-    -> std::pair<geom::RectangleD, geom::Size>
++auto mf::resolve_viewport(
++    wl_resource* viewport,
++    std::optional<geom::RectangleD> const& source,
++    std::optional<geom::Size> const& destination,
++    int32_t scale,
++    geom::Size buffer_size,
++    MirOrientation orientation,
++    MirMirrorMode mirror_mode) -> std::pair<geom::RectangleD, geom::Size>
+ {
++    // The surface, in buffer pixels: the buffer with its transform undone, before the scale
++    auto const surface_size = transformed_buffer_size(buffer_size, orientation);
++    double const surface_width = surface_size.width.as_int();
++    double const surface_height = surface_size.height.as_int();
++
+     auto const src_bounds =
+         [&]()
+         {
+-            auto const entire_buffer = geom::RectangleD{{0, 0}, geom::SizeD{buffer_size}};
+-            if (source)
++            if (!source)
+             {
+-                auto raw_source = source.value();
+-                /* Viewport coordinates are in buffer coordinates *after* applying transformation and scale.
+-                 * That means this rectangle needs to be scaled. (And have buffer transform applied, when we support that)
+-                 */
+-                geom::RectangleD source_in_buffer_coords{
+-                    {raw_source.left().as_value() * scale, raw_source.top().as_value() * scale},
+-                    raw_source.size * scale
+-                };
+-                if (!entire_buffer.contains(source_in_buffer_coords))
+-                {
+-                    throw wayland::ProtocolError{
+-                        resource,
+-                        wayland::Viewport::Error::out_of_buffer,
+-                        "Source viewport (%f, %f), (%f × %f) is not entirely within buffer (%i × %i)",
+-                        source_in_buffer_coords.left().as_value(),
+-                        source_in_buffer_coords.top().as_value(),
+-                        source_in_buffer_coords.size.width.as_value(),
+-                        source_in_buffer_coords.size.height.as_value(),
+-                        buffer_size.width.as_uint32_t(),
+-                        buffer_size.height.as_uint32_t()
+-                    };
+-                }
+-                return source_in_buffer_coords;
++                return geom::RectangleD{{0, 0}, geom::SizeD{buffer_size}};
+             }
+-            else
++
++            /* The source rectangle is in surface coordinates: after the buffer transform and
++             * scale. Scaled, it is a part of the transformed buffer...
++             */
++            auto const& raw_source = source.value();
++            double const left = raw_source.left().as_value() * scale;
++            double const top = raw_source.top().as_value() * scale;
++            double const right = left + raw_source.size.width.as_value() * scale;
++            double const bottom = top + raw_source.size.height.as_value() * scale;
++
++            if (left < 0 || top < 0 || right > surface_width || bottom > surface_height)
+             {
+-                return entire_buffer;
++                throw wayland::ProtocolError{
++                    viewport,
++                    wayland::Viewport::Error::out_of_buffer,
++                    "Source viewport (%f, %f), (%f × %f) is not entirely within buffer (%i × %i as the surface shows it)",
++                    left,
++                    top,
++                    right - left,
++                    bottom - top,
++                    surface_size.width.as_int(),
++                    surface_size.height.as_int()
++                };
+             }
++
++            // ...and its corners are turned and mirrored into the buffer as the content was
++            auto const a = surface_to_buffer(left, top, surface_width, surface_height, orientation, mirror_mode);
++            auto const b = surface_to_buffer(right, bottom, surface_width, surface_height, orientation, mirror_mode);
++            return geom::RectangleD{
++                {std::min(a.x, b.x), std::min(a.y, b.y)},
++                {std::abs(a.x - b.x), std::abs(a.y - b.y)}};
+         }();
+ 
+     auto const logical_size =
+@@ -152,20 +230,23 @@ auto mf::Viewport::resolve_viewport(int32_t scale, geom::Size buffer_size) const
+             {
+                 return destination.value();
+             }
+-            if (as_int_size_if_exact(src_bounds.size))
++            if (!source)
+             {
+-                return as_int_size_if_exact(src_bounds.size).value() / scale;
++                return surface_size / scale;
+             }
+-            else
++            // Without a destination the surface has the size of the source rectangle
++            if (auto const source_size = as_int_size_if_exact(source.value().size))
+             {
+-                throw wayland::ProtocolError{
+-                    resource,
+-                    wayland::Viewport::Error::bad_size,
+-                    "No wp_viewport destination set, and source size (%f × %f) is not integral", src_bounds.size.width.as_value(), src_bounds.size.height.as_value()};
++                return source_size.value();
+             }
++            throw wayland::ProtocolError{
++                viewport,
++                wayland::Viewport::Error::bad_size,
++                "No wp_viewport destination set, and source size (%f × %f) is not integral",
++                source.value().size.width.as_value(),
++                source.value().size.height.as_value()};
+         }();
+ 
+-    viewport_changed = false;
+     return std::make_pair(src_bounds, logical_size);
+ }
+ 
+@@ -201,7 +282,6 @@ void mf::Viewport::set_source(double x, double y, double width, double height)
+     {
+         source = geometry::RectangleD{{x, y}, {width, height}};
+     }
+-    viewport_changed = true;
+ }
+ 
+ void mf::Viewport::set_destination(int32_t width, int32_t height)
+@@ -234,5 +314,4 @@ void mf::Viewport::set_destination(int32_t width, int32_t height)
+         destination = geometry::Size{width, height};
+     }
+ 
+-    viewport_changed = true;
+ }
+diff --git a/src/server/frontend_wayland/wp_viewporter.h b/src/server/frontend_wayland/wp_viewporter.h
+index 6d189c3818..75a200a6c7 100644
+--- a/src/server/frontend_wayland/wp_viewporter.h
++++ b/src/server/frontend_wayland/wp_viewporter.h
+@@ -23,8 +23,10 @@
+ #include "wayland_wrapper.h"
+ 
+ #include <mir/geometry/rectangle.h>
++#include <mir_toolkit/common.h>
+ 
+ #include <optional>
++#include <utility>
+ 
+ namespace mir::frontend
+ {
+@@ -39,6 +41,54 @@ private:
+     void bind(wl_resource* new_wp_viewporter) override;
+ };
+ 
++/**
++ * The size of a buffer as a surface shows it: the buffer transform turns the content by
++ * `orientation`, and a quarter turn swaps width and height. In buffer pixels.
++ */
++auto transformed_buffer_size(geometry::Size buffer_size, MirOrientation orientation) -> geometry::Size;
++
++/**
++ * What a wl_surface shows of its buffer, and how large the surface is
++ *
++ * The buffer transform (`orientation` and `mirror_mode`, as OutputManager::from_output_transform()
++ * gives them for wl_surface.set_buffer_transform) is what the client did to the content: mirrored
++ * left to right first if `mirror_mode` is horizontal, then turned counter-clockwise by
++ * `orientation`. The surface is the buffer with that undone and divided by `scale`.
++ *
++ * \param viewport     The wp_viewport errors are reported on; may be null when there is no
++ *                     `source` and no `destination`, which cannot fail
++ * \param source       wp_viewport.set_source, if set: in surface coordinates, that is, after
++ *                     the buffer transform and scale
++ * \param destination  wp_viewport.set_destination, if set
++ * \returns The part of the buffer to sample, in buffer pixels as the buffer is stored (before
++ *          the transform is undone: its corners are turned and mirrored along with the content),
++ *          and the logical size of the surface
++ * \throws A wayland::ProtocolError if any of the wp_viewporter preconditions are not met:
++ *         out_of_buffer for a source that is not within the surface, bad_size for a source
++ *         of non-integer size without a destination.
++ */
++auto resolve_viewport(
++    wl_resource* viewport,
++    std::optional<geometry::RectangleD> const& source,
++    std::optional<geometry::Size> const& destination,
++    int32_t scale,
++    geometry::Size buffer_size,
++    MirOrientation orientation,
++    MirMirrorMode mirror_mode) -> std::pair<geometry::RectangleD, geometry::Size>;
++
++/**
++ * What a client has set on a wp_viewport. It is double-buffered state of the wl_surface:
++ * a wl_surface.commit takes it as it is then, and it applies together with the rest of
++ * that commit, whenever that is.
++ */
++struct ViewportParams
++{
++    std::optional<geometry::RectangleD> source;
++    std::optional<geometry::Size> destination;
++
++    auto operator==(ViewportParams const&) const -> bool = default;
++};
++
+ /**
+  * Manages the wp_viewport state
+  *
+@@ -51,24 +101,15 @@ public:
+     ~Viewport() override;
+ 
+     /**
+-     * Have the source or destination values changed since the last `resolve_viewport`?
++     * The source and destination as the client's requests have set them so far. A wl_surface
++     * takes them at its commit; they are not what the surface shows until that commit is applied.
+      */
+-    auto changed_since_last_resolve() -> bool;
++    auto params() const -> ViewportParams;
+ 
+-    /**
+-     * Combine the viewport parameters with submitted buffer and scale to produce final parameters
+-     *
+-     * \returns The source viewport into the buffer, in buffer coordinates, and
+-     *          The logical (post-scaling) size of this wl_surface
+-     * \throws A wayland::ProtocolError if any of the wp_viewporter preconditions are not met.
+-     */
+-    auto resolve_viewport(int32_t scale, geometry::Size buffer_size) const
+-        -> std::pair<geometry::RectangleD, geometry::Size>;
+ private:
+     void set_source(double x, double y, double width, double height) override;
+     void set_destination(int32_t width, int32_t height) override;
+ 
+-    bool mutable viewport_changed;
+     wayland::Weak<wayland::Surface> surface;
+     std::optional<geometry::RectangleD> source;
+     std::optional<geometry::Size> destination;
+diff --git a/src/server/scene/basic_surface.cpp b/src/server/scene/basic_surface.cpp
+index 9d3b176815..f3cd1c2530 100644
+--- a/src/server/scene/basic_surface.cpp
++++ b/src/server/scene/basic_surface.cpp
+@@ -783,8 +783,6 @@ public:
+         geom::Point top_left,
+         std::optional<geom::Rectangle> const& clip_area,
+         glm::mat4 const& transform,
+-        MirOrientation orientation,
+-        MirMirrorMode mirror_mode,
+         float alpha,
+         mg::Renderable::ID id,
+         ms::Surface const* surface,
+@@ -794,8 +792,6 @@ public:
+         screen_position_{top_left, entry->size()},
+         clip_area_{clip_area},
+         transformation_{transform},
+-        orientation_{orientation},
+-        mirror_mode_{mirror_mode},
+         id_{id},
+         surface{surface},
+         opaque_region_{translate_opaque_region(
+@@ -827,11 +823,13 @@ public:
+     glm::mat4 transformation() const override
+     { return transformation_; }
+ 
++    // The transform of the buffer is that of its stream: each wl_surface of
++    // a window (the main one, every subsurface) has a buffer transform of its own
+     MirOrientation orientation() const override
+-    { return orientation_; }
++    { return entry->orientation(); }
+ 
+     MirMirrorMode mirror_mode() const override
+-    { return mirror_mode_; }
++    { return entry->mirror_mode(); }
+ 
+     bool shaped() const override
+     {
+@@ -857,8 +855,6 @@ private:
+     geom::Rectangle const screen_position_;
+     std::optional<geom::Rectangle> const clip_area_;
+     glm::mat4 const transformation_;
+-    MirOrientation orientation_;
+-    MirMirrorMode mirror_mode_;
+     mg::Renderable::ID const id_;
+     ms::Surface const* surface;
+     std::optional<geom::Rectangles> const opaque_region_;
+@@ -923,8 +919,6 @@ mg::RenderableList ms::BasicSurface::generate_renderables(mc::CompositorID id) c
+                 content_top_left_ + info.displacement,
+                 state->clip_area,
+                 state->transformation_matrix,
+-                state->orientation,
+-                state->mirror_mode,
+                 state->surface_alpha,
+                 info.stream.get(),
+                 this,
+diff --git a/tests/include/mir/test/doubles/mock_buffer_stream.h b/tests/include/mir/test/doubles/mock_buffer_stream.h
+index d901006854..d435fbc4c1 100644
+--- a/tests/include/mir/test/doubles/mock_buffer_stream.h
++++ b/tests/include/mir/test/doubles/mock_buffer_stream.h
+@@ -37,6 +37,8 @@ struct MockBufferStream : public compositor::BufferStream
+         MOCK_METHOD(geometry::Size, size, (), (const override));
+         MOCK_METHOD(geometry::RectangleD, source_rect, (), (const override));
+         MOCK_METHOD(graphics::DRMFormat, pixel_format, (), (const override));
++        MOCK_METHOD(MirOrientation, orientation, (), (const override));
++        MOCK_METHOD(MirMirrorMode, mirror_mode, (), (const override));
+     };
+ 
+     int buffers_ready_{0};
+diff --git a/tests/include/mir/test/doubles/stub_buffer_stream.h b/tests/include/mir/test/doubles/stub_buffer_stream.h
+index ddfccd8abe..f4d69a9328 100644
+--- a/tests/include/mir/test/doubles/stub_buffer_stream.h
++++ b/tests/include/mir/test/doubles/stub_buffer_stream.h
+@@ -66,6 +66,16 @@ public:
+             {
+                 return graphics::DRMFormat::from_mir_format(mir_pixel_format_xbgr_8888);
+             }
++
++            auto orientation() const -> MirOrientation override
++            {
++                return mir_orientation_normal;
++            }
++
++            auto mirror_mode() const -> MirMirrorMode override
++            {
++                return mir_mirror_mode_none;
++            }
+         private:
+             std::shared_ptr<graphics::Buffer> const buf;
+         };
+diff --git a/tests/mir_test_framework/stubbed_graphics_platform.cpp b/tests/mir_test_framework/stubbed_graphics_platform.cpp
+index 3e70619023..2f22119169 100644
+--- a/tests/mir_test_framework/stubbed_graphics_platform.cpp
++++ b/tests/mir_test_framework/stubbed_graphics_platform.cpp
+@@ -17,6 +17,7 @@
+ #include "stubbed_graphics_platform.h"
+ 
+ #include <mir/graphics/platform.h>
++#include <mir/graphics/drm_syncobj.h>
+ 
+ #include <mir_toolkit/common.h>
+ #include <mir/test/doubles/stub_buffer_allocator.h>
+@@ -27,8 +28,12 @@
+ #include <boost/exception/errinfo_errno.hpp>
+ #include <boost/throw_exception.hpp>
+ 
++#include <atomic>
++#include <cstdlib>
+ #include <stdexcept>
+ 
++#include <unistd.h>
++
+ namespace geom = mir::geometry;
+ namespace mg = mir::graphics;
+ namespace mo = mir::options;
+@@ -38,6 +43,52 @@ namespace mtf = mir_test_framework;
+ namespace
+ {
+ 
++/* With MIR_TEST_STUB_DRM_SYNCOBJ in the environment: a provider that takes
++ * any fd for a DRM syncobj timeline, so that linux-drm-syncobj-v1 is offered
++ * without a DRM device. Its timelines call libdrm's syncobj functions with
++ * the fd they were given in the place of a DRM device: what they do is up to
++ * the test binary, which stands in for those functions.
++ */
++class StubDRMRenderingProvider : public mg::DRMRenderingProvider
++{
++public:
++    auto import_syncobj(mir::Fd const& syncobj_fd) -> std::unique_ptr<mg::drm::Syncobj> override
++    {
++        static std::atomic<uint32_t> next_handle{1};
++        return std::make_unique<mg::drm::Syncobj>(mir::Fd{::dup(syncobj_fd)}, next_handle++);
++    }
++
++    auto as_texture(std::shared_ptr<mg::Buffer> buffer) -> std::shared_ptr<mg::gl::Texture> override
++    {
++        return gl.as_texture(std::move(buffer));
++    }
++
++    auto surface_for_sink(mg::DisplaySink& sink, mg::GLConfig const& config)
++        -> std::unique_ptr<mg::gl::OutputSurface> override
++    {
++        return gl.surface_for_sink(sink, config);
++    }
++
++    auto suitability_for_allocator(std::shared_ptr<mg::GraphicBufferAllocator> const& allocator)
++        -> mg::probe::Result override
++    {
++        return gl.suitability_for_allocator(allocator);
++    }
++
++    auto suitability_for_display(mg::DisplaySink& sink) -> mg::probe::Result override
++    {
++        return gl.suitability_for_display(sink);
++    }
++
++    auto make_framebuffer_provider(mg::DisplaySink& sink) -> std::unique_ptr<FramebufferProvider> override
++    {
++        return gl.make_framebuffer_provider(sink);
++    }
++
++private:
++    mtd::StubGlRenderingProvider gl;
++};
++
+ class StubGraphicBufferAllocator : public mtd::StubBufferAllocator
+ {
+  public:
+@@ -97,6 +148,10 @@ auto mtf::StubGraphicPlatform::maybe_create_provider(
+     {
+         return std::make_shared<mtd::StubGlRenderingProvider>();
+     }
++    if (dynamic_cast<mg::DRMRenderingProvider::Tag const*>(&tag) && std::getenv("MIR_TEST_STUB_DRM_SYNCOBJ"))
++    {
++        return std::make_shared<StubDRMRenderingProvider>();
++    }
+     return nullptr;
+ }
+ 
+diff --git a/tests/miral/CMakeLists.txt b/tests/miral/CMakeLists.txt
+index f773f928f3..509bc37683 100644
+--- a/tests/miral/CMakeLists.txt
++++ b/tests/miral/CMakeLists.txt
+@@ -89,6 +89,8 @@ mir_add_wrapped_executable(miral-test NOINSTALL
+     sticky_keys.cpp
+     runner.cpp
+     wayland_extensions.cpp
++    wayland_commit_state.cpp
++    wayland_viewport.cpp
+     zone.cpp
+     example_xdg_shell_v6.cpp example_xdg_shell_v6.h
+ )
+@@ -103,6 +105,12 @@ target_link_libraries(miral-test
+     PkgConfig::UUID
+ )
+ 
++# wayland_commit_state.cpp stands in for these: the libraries loaded find them in the test binary
++target_link_options(miral-test PRIVATE
++    "LINKER:--export-dynamic-symbol=drmSyncobj*"
++    "LINKER:--export-dynamic-symbol=wl_event_loop_add_fd"
++)
++
+ option(MIR_RUN_MIRAL_TESTS "Run miral tests as part of testsuite" ON)
+ 
+ if(MIR_RUN_MIRAL_TESTS)
+diff --git a/tests/miral/wayland_commit_state.cpp b/tests/miral/wayland_commit_state.cpp
+new file mode 100644
+index 0000000000..bff72f7d29
+--- /dev/null
++++ b/tests/miral/wayland_commit_state.cpp
+@@ -0,0 +1,599 @@
++/*
++ * Copyright (C) 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/* The state a wl_surface commit applies, when the commit is applied later
++ * than it is made: when it waits for its linux-drm-syncobj acquire point, or
++ * is cached as a synchronised subsurface's.
++ *
++ * There is no DRM device here. The stub graphics platform takes any fd for a
++ * syncobj timeline when MIR_TEST_STUB_DRM_SYNCOBJ is set, and this binary
++ * stands in for libdrm's syncobj functions: a point is reached when a test
++ * says so (FakeSyncobj::reach()).
++ */
++
++#include <miral/test_server.h>
++#include <miral/internal_client.h>
++#include <miral/window_manager_tools.h>
++
++#include <mir/scene/surface.h>
++#include <mir/graphics/renderable.h>
++
++#include <wayland-client.h>
++#include <wayland-server-core.h>
++
++#include <dlfcn.h>
++#include <sys/eventfd.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <condition_variable>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <set>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++using namespace testing;
++namespace geom = mir::geometry;
++
++namespace mir::wayland
++{
++extern struct wl_interface const wp_viewporter_interface_data;
++extern struct wl_interface const wp_viewport_interface_data;
++extern struct wl_interface const wp_linux_drm_syncobj_manager_v1_interface_data;
++extern struct wl_interface const wp_linux_drm_syncobj_timeline_v1_interface_data;
++extern struct wl_interface const wp_linux_drm_syncobj_surface_v1_interface_data;
++extern struct wl_interface const xdg_wm_base_interface_data;
++extern struct wl_interface const xdg_surface_interface_data;
++extern struct wl_interface const xdg_toplevel_interface_data;
++}
++
++namespace
++{
++/* The syncobj timeline points the server waits for: one timeline's worth,
++ * as the tests use one at a time
++ */
++struct FakeSyncobj
++{
++    static auto instance() -> FakeSyncobj&
++    {
++        static FakeSyncobj fake;
++        return fake;
++    }
++
++    // The timeline has reached point: what waits for it, or for one before it, is woken
++    void reach(uint64_t point)
++    {
++        std::lock_guard lock{mutex};
++        reached = std::max(reached, point);
++        for (auto i = waits.begin(); i != waits.end();)
++        {
++            if (i->point <= reached)
++            {
++                eventfd_write(i->fd, 1);
++                close(i->fd);
++                i = waits.erase(i);
++            }
++            else
++            {
++                ++i;
++            }
++        }
++    }
++
++    // The server cannot wait for the next point it is asked to (wl_event_loop_add_fd() fails)
++    void refuse_next_wait()
++    {
++        std::lock_guard lock{mutex};
++        refuse_next = true;
++    }
++
++    void reset()
++    {
++        std::lock_guard lock{mutex};
++        for (auto const& wait : waits)
++            close(wait.fd);
++        waits.clear();
++        refused.clear();
++        refuse_next = false;
++        reached = 0;
++    }
++
++    // drmSyncobjEventfd()
++    auto wake_at(uint64_t point, int eventfd) -> int
++    {
++        std::lock_guard lock{mutex};
++        if (refuse_next)
++        {
++            refused.insert(eventfd);
++            refuse_next = false;
++        }
++        auto const copy = dup(eventfd);
++        if (copy < 0)
++            return -errno;
++        if (point <= reached)
++        {
++            eventfd_write(copy, 1);
++            close(copy);
++        }
++        else
++        {
++            waits.push_back(Wait{point, copy});
++        }
++        return 0;
++    }
++
++    // wl_event_loop_add_fd()
++    auto refuses(int fd) -> bool
++    {
++        std::lock_guard lock{mutex};
++        return refused.erase(fd) > 0;
++    }
++
++private:
++    struct Wait
++    {
++        uint64_t point;
++        int fd;
++    };
++
++    std::mutex mutex;
++    std::vector<Wait> waits;
++    std::set<int> refused;
++    bool refuse_next{false};
++    uint64_t reached{0};
++};
++}
++
++// libdrm's syncobj functions, as the stub platform's timelines need them
++extern "C" int drmSyncobjEventfd(int, uint32_t, uint64_t point, int ev_fd, uint32_t)
++{
++    return FakeSyncobj::instance().wake_at(point, ev_fd);
++}
++
++extern "C" int drmSyncobjTimelineSignal(int, uint32_t const*, uint64_t*, uint32_t)
++{
++    return 0;
++}
++
++extern "C" int drmSyncobjTimelineWait(int, uint32_t*, uint64_t*, unsigned, int64_t, unsigned, uint32_t*)
++{
++    return 0;
++}
++
++extern "C" int drmSyncobjDestroy(int, uint32_t)
++{
++    return 0;
++}
++
++// libwayland-server's, but for a wait FakeSyncobj refuses
++extern "C" auto wl_event_loop_add_fd(
++    wl_event_loop* loop, int fd, uint32_t mask, wl_event_loop_fd_func_t func, void* data) -> wl_event_source*
++{
++    static auto const real =
++        reinterpret_cast<wl_event_source*(*)(wl_event_loop*, int, uint32_t, wl_event_loop_fd_func_t, void*)>(
++            dlsym(RTLD_NEXT, "wl_event_loop_add_fd"));
++    if (FakeSyncobj::instance().refuses(fd))
++        return nullptr;
++    return real(loop, fd, mask, func, data);
++}
++
++namespace
++{
++class WaylandClient
++{
++public:
++    void operator()(struct wl_display* display)
++    {
++        code(display);
++    }
++
++    void operator()(std::weak_ptr<mir::scene::Session> const&)
++    {
++    }
++
++    std::function<void (struct wl_display*)> code = [](auto){};
++};
++
++struct Client
++{
++    explicit Client(wl_display* display)
++        : display{display}
++    {
++        auto const registry = wl_display_get_registry(display);
++        static wl_registry_listener const listener{
++            [](void* data, wl_registry* registry, uint32_t name, char const* interface, uint32_t)
++            {
++                auto const self = static_cast<Client*>(data);
++                auto const bind = [&](wl_interface const* as, uint32_t version)
++                    { return static_cast<wl_proxy*>(wl_registry_bind(registry, name, as, version)); };
++                if (!strcmp(interface, wl_compositor_interface.name))
++                    self->compositor = reinterpret_cast<wl_compositor*>(bind(&wl_compositor_interface, 4));
++                else if (!strcmp(interface, wl_subcompositor_interface.name))
++                    self->subcompositor = reinterpret_cast<wl_subcompositor*>(bind(&wl_subcompositor_interface, 1));
++                else if (!strcmp(interface, wl_shm_interface.name))
++                    self->shm = reinterpret_cast<wl_shm*>(bind(&wl_shm_interface, 1));
++                else if (!strcmp(interface, mir::wayland::wp_viewporter_interface_data.name))
++                    self->viewporter = bind(&mir::wayland::wp_viewporter_interface_data, 1);
++                else if (!strcmp(interface, mir::wayland::wp_linux_drm_syncobj_manager_v1_interface_data.name))
++                    self->syncobj = bind(&mir::wayland::wp_linux_drm_syncobj_manager_v1_interface_data, 1);
++                else if (!strcmp(interface, mir::wayland::xdg_wm_base_interface_data.name))
++                    self->wm_base = bind(&mir::wayland::xdg_wm_base_interface_data, 1);
++            },
++            [](void*, wl_registry*, uint32_t) {}};
++        wl_registry_add_listener(registry, &listener, this);
++        wl_display_roundtrip(display);
++        wl_registry_destroy(registry);
++
++        if (wm_base)
++        {
++            static void (*const ping)(void*, wl_proxy*, uint32_t) =
++                [](void*, wl_proxy* wm_base, uint32_t serial)
++                {
++                    wl_proxy_marshal_flags(wm_base, 3, nullptr, 1, 0, serial);   // xdg_wm_base.pong
++                };
++            wl_proxy_add_listener(wm_base, reinterpret_cast<void(**)(void)>(const_cast<void(**)(void*, wl_proxy*, uint32_t)>(&ping)), this);
++        }
++        if (syncobj)
++        {
++            auto const fd = eventfd(0, EFD_CLOEXEC);
++            // wp_linux_drm_syncobj_manager_v1.import_timeline
++            timeline = wl_proxy_marshal_flags(
++                syncobj, 2, &mir::wayland::wp_linux_drm_syncobj_timeline_v1_interface_data, 1, 0, nullptr, fd);
++            close(fd);
++        }
++    }
++
++    /// The globals the tests use that the server does not offer
++    auto missing_globals() const -> std::string
++    {
++        std::string missing;
++        for (auto const& [name, bound] : {
++                 std::pair{"wl_compositor", compositor != nullptr},
++                 std::pair{"wl_subcompositor", subcompositor != nullptr},
++                 std::pair{"wl_shm", shm != nullptr},
++                 std::pair{"wp_viewporter", viewporter != nullptr},
++                 std::pair{"wp_linux_drm_syncobj_manager_v1", syncobj != nullptr},
++                 std::pair{"xdg_wm_base", wm_base != nullptr}})
++        {
++            if (!bound)
++                missing += std::string{" "} + name;
++        }
++        return missing;
++    }
++
++    auto make_buffer(int width, int height) -> wl_buffer*
++    {
++        int const stride = width * 4, size = stride * height;
++        int const fd = memfd_create("wayland_commit_state", MFD_CLOEXEC);
++        if (fd < 0 || ftruncate(fd, size) < 0)
++            return nullptr;
++        auto const pool = wl_shm_create_pool(shm, fd, size);
++        auto const buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888);
++        wl_shm_pool_destroy(pool);
++        close(fd);
++        return buffer;
++    }
++
++    // wp_viewporter.get_viewport
++    auto viewport_of(wl_surface* surface) -> wl_proxy*
++    {
++        return wl_proxy_marshal_flags(
++            viewporter, 1, &mir::wayland::wp_viewport_interface_data, 1, 0, nullptr, surface);
++    }
++
++    // wp_viewport.set_source
++    static void set_source(wl_proxy* viewport, int x, int y, int width, int height)
++    {
++        wl_proxy_marshal_flags(
++            viewport, 1, nullptr, 1, 0,
++            wl_fixed_from_int(x), wl_fixed_from_int(y), wl_fixed_from_int(width), wl_fixed_from_int(height));
++    }
++
++    // wp_linux_drm_syncobj_manager_v1.get_surface
++    auto syncobj_surface_of(wl_surface* surface) -> wl_proxy*
++    {
++        return wl_proxy_marshal_flags(
++            syncobj, 1, &mir::wayland::wp_linux_drm_syncobj_surface_v1_interface_data, 1, 0, nullptr, surface);
++    }
++
++    // The next commit of the surface waits for acquire and gives the buffer back at release
++    void set_points(wl_proxy* syncobj_surface, uint32_t acquire, uint32_t release)
++    {
++        wl_proxy_marshal_flags(syncobj_surface, 1, nullptr, 1, 0, timeline, 0u, acquire);   // set_acquire_point
++        wl_proxy_marshal_flags(syncobj_surface, 2, nullptr, 1, 0, timeline, 0u, release);   // set_release_point
++    }
++
++    // A window (xdg_toplevel) of the surface, mapped with its buffer
++    void map_as_window(wl_surface* surface, wl_buffer* buffer)
++    {
++        struct Configured
++        {
++            std::optional<uint32_t> serial;
++        } configured;
++        static void (*const configure)(void*, wl_proxy*, uint32_t) =
++            [](void* data, wl_proxy*, uint32_t serial)
++            {
++                if (auto const configured = static_cast<Configured*>(data))
++                    configured->serial = serial;
++            };
++        auto const xdg_surface = wl_proxy_marshal_flags(
++            wm_base, 2, &mir::wayland::xdg_surface_interface_data, 1, 0, nullptr, surface);
++        wl_proxy_add_listener(
++            xdg_surface,
++            reinterpret_cast<void(**)(void)>(const_cast<void(**)(void*, wl_proxy*, uint32_t)>(&configure)),
++            &configured);
++        wl_proxy_marshal_flags(xdg_surface, 1, &mir::wayland::xdg_toplevel_interface_data, 1, 0, nullptr);
++        wl_surface_commit(surface);
++        while (!configured.serial && wl_display_roundtrip(display) >= 0)
++        {
++        }
++        wl_proxy_marshal_flags(xdg_surface, 4, nullptr, 1, 0, configured.serial.value_or(0));   // ack_configure
++        wl_proxy_set_user_data(xdg_surface, nullptr);
++        wl_surface_attach(surface, buffer, 0, 0);
++        wl_surface_commit(surface);
++        wl_display_roundtrip(display);
++    }
++
++    /// What the server has made of the requests so far: nothing if it took them, or the error it ended the client with
++    auto error() -> std::optional<std::string>
++    {
++        wl_display_roundtrip(display);
++        wl_display_roundtrip(display);
++        if (!wl_display_get_error(display))
++            return std::nullopt;
++        wl_interface const* interface = nullptr;
++        uint32_t id = 0;
++        auto const code = wl_display_get_protocol_error(display, &interface, &id);
++        return std::string{interface ? interface->name : "?"} + " error " + std::to_string(code);
++    }
++
++    wl_display* const display;
++    wl_compositor* compositor{nullptr};
++    wl_subcompositor* subcompositor{nullptr};
++    wl_shm* shm{nullptr};
++    wl_proxy* viewporter{nullptr};
++    wl_proxy* syncobj{nullptr};
++    wl_proxy* timeline{nullptr};
++    wl_proxy* wm_base{nullptr};
++};
++
++std::optional<std::string> const no_error;
++
++struct WaylandCommitState : miral::TestServer
++{
++    WaylandCommitState()
++    {
++        // The stub platform renders too: its rendering provider imports the timelines
++        add_to_environment("MIR_SERVER_PLATFORM_RENDERING_LIBS", "mir:stub-graphics");
++        add_to_environment("MIR_TEST_STUB_DRM_SYNCOBJ", "1");
++        add_server_init(launcher);
++        FakeSyncobj::instance().reset();
++    }
++
++    ~WaylandCommitState()
++    {
++        FakeSyncobj::instance().reset();
++    }
++
++    /// Runs \p code as a client; what it returns
++    auto as_client(std::function<std::optional<std::string>(Client&)> const& code)
++        -> std::optional<std::string>
++    {
++        bool client_run = false;
++        std::optional<std::string> result{"the client did not run"};
++        std::condition_variable cv;
++        std::mutex mutex;
++
++        client.code = [&](struct wl_display* display)
++            {
++                {
++                    std::lock_guard lock{mutex};
++                    Client wayland{display};
++                    auto const missing = wayland.missing_globals();
++                    result = missing.empty() ? code(wayland) : std::optional<std::string>{"missing globals:" + missing};
++                    client_run = true;
++                }
++                cv.notify_one();
++            };
++
++        std::unique_lock lock{mutex};
++        launcher.launch(client);
++        cv.wait(lock, [&]{ return client_run; });
++        return result;
++    }
++
++    /// Where the window's buffer of \p size is drawn, from the top left of the one of \p window_size
++    auto drawn_at(geom::Size window_size, geom::Size size) -> std::optional<geom::Displacement>
++    {
++        std::optional<geom::Displacement> result;
++        invoke_tools([&](miral::WindowManagerTools& tools)
++            {
++                std::shared_ptr<mir::scene::Surface> const window = tools.active_window();
++                if (!window)
++                    return;
++                std::optional<geom::Point> window_at, at;
++                for (auto const& renderable : window->generate_renderables(this))
++                {
++                    auto const position = renderable->screen_position();
++                    if (position.size == window_size)
++                        window_at = position.top_left;
++                    else if (position.size == size)
++                        at = position.top_left;
++                }
++                if (window_at && at)
++                    result = at.value() - window_at.value();
++            });
++        return result;
++    }
++
++    miral::InternalClientLauncher launcher;
++    WaylandClient client;
++};
++}
++
++TEST_F(WaylandCommitState, what_the_client_asks_for_while_a_commit_waits_is_its_next_commits)
++{
++    EXPECT_THAT(
++        as_client([](Client& client)
++            {
++                auto const buffer = client.make_buffer(80, 40);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const viewport = client.viewport_of(surface);
++                auto const sync = client.syncobj_surface_of(surface);
++
++                // Waits for point 1: the buffer as it is, all of it
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 80, 40);
++                client.set_points(sync, 1, 2);
++                wl_surface_commit(surface);
++                if (auto const error = client.error())
++                    return error;
++
++                // For the next commit, before point 1: turned, and all of the turned surface
++                wl_surface_set_buffer_transform(surface, WL_OUTPUT_TRANSFORM_90);
++                Client::set_source(viewport, 0, 0, 40, 80);
++                wl_display_roundtrip(client.display);
++                FakeSyncobj::instance().reach(1);
++                if (auto const error = client.error())
++                    return std::optional<std::string>{"when the first commit was applied: " + error.value()};
++
++                // The next commit
++                wl_surface_attach(surface, buffer, 0, 0);
++                client.set_points(sync, 3, 4);
++                wl_surface_commit(surface);
++                FakeSyncobj::instance().reach(3);
++                return client.error();
++            }),
++        Eq(no_error));
++}
++
++TEST_F(WaylandCommitState, a_commit_whose_acquire_point_cannot_be_waited_for_is_applied_at_once)
++{
++    EXPECT_THAT(
++        as_client([](Client& client)
++            {
++                auto const buffer = client.make_buffer(80, 40);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const viewport = client.viewport_of(surface);
++                auto const sync = client.syncobj_surface_of(surface);
++
++                // A source the buffer does not hold: the commit, once applied, ends the client
++                FakeSyncobj::instance().refuse_next_wait();
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 40, 80);
++                client.set_points(sync, 1, 2);
++                wl_surface_commit(surface);
++                return client.error();
++            }),
++        Eq(std::optional<std::string>{"wp_viewport error 2"}));
++}
++
++TEST_F(WaylandCommitState, a_surface_destroyed_while_its_commit_waits_is_not_applied)
++{
++    EXPECT_THAT(
++        as_client([](Client& client)
++            {
++                auto const buffer = client.make_buffer(80, 40);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const sync = client.syncobj_surface_of(surface);
++
++                wl_surface_attach(surface, buffer, 0, 0);
++                client.set_points(sync, 1, 2);
++                wl_surface_commit(surface);
++                if (auto const error = client.error())
++                    return error;
++
++                wl_proxy_marshal_flags(sync, 0, nullptr, 1, WL_MARSHAL_FLAG_DESTROY);
++                wl_surface_destroy(surface);
++                wl_display_roundtrip(client.display);
++                FakeSyncobj::instance().reach(1);
++                return client.error();
++            }),
++        Eq(no_error));
++}
++
++TEST_F(WaylandCommitState, an_offset_set_back_while_a_commit_waits_takes_the_place_of_the_waiting_ones)
++{
++    std::optional<geom::Displacement> at;
++    EXPECT_THAT(
++        as_client([&](Client& client)
++            {
++                auto const parent = wl_compositor_create_surface(client.compositor);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent);
++                wl_subsurface_set_desync(subsurface);
++                auto const sync = client.syncobj_surface_of(surface);
++                auto const buffer = client.make_buffer(20, 20);
++                client.map_as_window(parent, client.make_buffer(80, 40));
++
++                // Waits for point 1: moved by 10,10
++                wl_subsurface_set_position(subsurface, 10, 10);
++                wl_surface_attach(surface, buffer, 0, 0);
++                client.set_points(sync, 1, 2);
++                wl_surface_commit(surface);
++
++                // Takes its place: back where it was, at 0,0
++                wl_subsurface_set_position(subsurface, 0, 0);
++                wl_surface_attach(surface, buffer, 0, 0);
++                client.set_points(sync, 3, 4);
++                wl_surface_commit(surface);
++                wl_display_roundtrip(client.display);
++                FakeSyncobj::instance().reach(3);
++                if (auto const error = client.error())
++                    return error;
++
++                wl_surface_commit(parent);
++                auto const result = client.error();
++                at = drawn_at({80, 40}, {20, 20});
++                return result;
++            }),
++        Eq(no_error));
++    EXPECT_THAT(at, Eq(std::make_optional(geom::Displacement{0, 0})));
++}
++
++TEST_F(WaylandCommitState, an_offset_set_back_in_a_cached_commit_takes_the_place_of_the_cached_one)
++{
++    std::optional<geom::Displacement> at;
++    EXPECT_THAT(
++        as_client([&](Client& client)
++            {
++                auto const parent = wl_compositor_create_surface(client.compositor);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent);
++                auto const buffer = client.make_buffer(20, 20);
++                client.map_as_window(parent, client.make_buffer(80, 40));
++
++                // Cached (a synchronised subsurface): moved by 10,10, then back where it was, at 0,0
++                wl_subsurface_set_position(subsurface, 10, 10);
++                wl_surface_attach(surface, buffer, 0, 0);
++                wl_surface_commit(surface);
++                wl_subsurface_set_position(subsurface, 0, 0);
++                wl_surface_commit(surface);
++
++                wl_surface_commit(parent);
++                auto const result = client.error();
++                at = drawn_at({80, 40}, {20, 20});
++                return result;
++            }),
++        Eq(no_error));
++    EXPECT_THAT(at, Eq(std::make_optional(geom::Displacement{0, 0})));
++}
+diff --git a/tests/miral/wayland_viewport.cpp b/tests/miral/wayland_viewport.cpp
+new file mode 100644
+index 0000000000..c2ba1acf4e
+--- /dev/null
++++ b/tests/miral/wayland_viewport.cpp
+@@ -0,0 +1,347 @@
++/*
++ * Copyright (C) 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <miral/test_server.h>
++
++#include <miral/internal_client.h>
++
++#include <wayland-client.h>
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <condition_variable>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <string>
++
++#include <gtest/gtest.h>
++#include <gmock/gmock.h>
++
++using namespace testing;
++
++namespace mir::wayland
++{
++    extern struct wl_interface const wp_viewporter_interface_data;
++    extern struct wl_interface const wp_viewport_interface_data;
++}
++
++namespace
++{
++class WaylandClient
++{
++public:
++    void operator()(struct wl_display* display)
++    {
++        code(display);
++    }
++
++    void operator()(std::weak_ptr<mir::scene::Session> const&)
++    {
++    }
++
++    std::function<void (struct wl_display*)> code = [](auto){};
++};
++
++/* A client's wl_surface with a wp_viewport and an 80x40 wl_shm buffer to
++ * attach, and what the server makes of its commits.
++ */
++struct Client
++{
++    explicit Client(wl_display* display)
++        : display{display}
++    {
++        auto const registry = wl_display_get_registry(display);
++        static wl_registry_listener const listener{
++            [](void* data, wl_registry* registry, uint32_t name, char const* interface, uint32_t)
++            {
++                auto const self = static_cast<Client*>(data);
++                if (!strcmp(interface, wl_compositor_interface.name))
++                    self->compositor = static_cast<wl_compositor*>(
++                        wl_registry_bind(registry, name, &wl_compositor_interface, 4));
++                else if (!strcmp(interface, wl_subcompositor_interface.name))
++                    self->subcompositor = static_cast<wl_subcompositor*>(
++                        wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
++                else if (!strcmp(interface, wl_shm_interface.name))
++                    self->shm = static_cast<wl_shm*>(wl_registry_bind(registry, name, &wl_shm_interface, 1));
++                else if (!strcmp(interface, mir::wayland::wp_viewporter_interface_data.name))
++                    self->viewporter = static_cast<wl_proxy*>(
++                        wl_registry_bind(registry, name, &mir::wayland::wp_viewporter_interface_data, 1));
++            },
++            [](void*, wl_registry*, uint32_t) {}};
++        wl_registry_add_listener(registry, &listener, this);
++        wl_display_roundtrip(display);
++        wl_registry_destroy(registry);
++    }
++
++    auto has_globals() const -> bool
++    {
++        return compositor && subcompositor && shm && viewporter;
++    }
++
++    auto make_buffer() -> wl_buffer*
++    {
++        int const width = 80, height = 40, stride = width * 4, size = stride * height;
++        int const fd = memfd_create("wayland_viewport", MFD_CLOEXEC);
++        if (fd < 0 || ftruncate(fd, size) < 0)
++            return nullptr;
++        auto const pool = wl_shm_create_pool(shm, fd, size);
++        auto const buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888);
++        wl_shm_pool_destroy(pool);
++        close(fd);
++        return buffer;
++    }
++
++    // wp_viewporter.get_viewport
++    auto viewport_of(wl_surface* surface) -> wl_proxy*
++    {
++        return wl_proxy_marshal_flags(
++            viewporter, 1, &mir::wayland::wp_viewport_interface_data, 1, 0, nullptr, surface);
++    }
++
++    // wp_viewport.set_source
++    static void set_source(wl_proxy* viewport, int x, int y, int width, int height)
++    {
++        wl_proxy_marshal_flags(
++            viewport, 1, nullptr, 1, 0,
++            wl_fixed_from_int(x), wl_fixed_from_int(y), wl_fixed_from_int(width), wl_fixed_from_int(height));
++    }
++
++    // wp_viewport.destroy
++    static void destroy(wl_proxy* viewport)
++    {
++        wl_proxy_marshal_flags(viewport, 0, nullptr, 1, WL_MARSHAL_FLAG_DESTROY);
++    }
++
++    /// What the server has made of the requests so far: nothing if it took them, or the error it ended the client with
++    auto error() -> std::optional<std::string>
++    {
++        wl_display_roundtrip(display);
++        wl_display_roundtrip(display);
++        if (!wl_display_get_error(display))
++            return std::nullopt;
++        wl_interface const* interface = nullptr;
++        uint32_t id = 0;
++        auto const code = wl_display_get_protocol_error(display, &interface, &id);
++        return std::string{interface ? interface->name : "?"} + " error " + std::to_string(code);
++    }
++
++    wl_display* const display;
++    wl_compositor* compositor{nullptr};
++    wl_subcompositor* subcompositor{nullptr};
++    wl_shm* shm{nullptr};
++    wl_proxy* viewporter{nullptr};
++};
++
++std::optional<std::string> const no_error;
++std::optional<std::string> const out_of_buffer{"wp_viewport error 2"};
++
++struct WaylandViewport : miral::TestServer
++{
++    WaylandViewport()
++    {
++        add_server_init(launcher);
++    }
++
++    /// Runs \p code as a client with an 80x40 buffer; what it returns
++    auto as_client(std::function<std::optional<std::string>(Client&, wl_buffer*)> const& code)
++        -> std::optional<std::string>
++    {
++        bool client_run = false;
++        std::optional<std::string> result{"the client did not run"};
++        std::condition_variable cv;
++        std::mutex mutex;
++
++        client.code = [&](struct wl_display* display)
++            {
++                {
++                    std::lock_guard lock{mutex};
++                    Client wayland{display};
++                    if (!wayland.has_globals())
++                    {
++                        result = "missing globals";
++                    }
++                    else if (auto const buffer = wayland.make_buffer())
++                    {
++                        result = code(wayland, buffer);
++                    }
++                    else
++                    {
++                        result = "no buffer";
++                    }
++                    client_run = true;
++                }
++                cv.notify_one();
++            };
++
++        std::unique_lock lock{mutex};
++        launcher.launch(client);
++        cv.wait(lock, [&]{ return client_run; });
++        return result;
++    }
++
++    miral::InternalClientLauncher launcher;
++    WaylandClient client;
++};
++}
++
++TEST_F(WaylandViewport, source_of_the_whole_buffer_is_accepted)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const viewport = client.viewport_of(surface);
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 80, 40);
++                wl_surface_commit(surface);
++                return client.error();
++            }),
++        Eq(no_error));
++}
++
++TEST_F(WaylandViewport, source_of_the_whole_surface_of_a_turned_buffer_is_accepted)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const viewport = client.viewport_of(surface);
++                wl_surface_attach(surface, buffer, 0, 0);
++                wl_surface_set_buffer_transform(surface, WL_OUTPUT_TRANSFORM_270);
++                Client::set_source(viewport, 0, 0, 40, 80);
++                wl_surface_commit(surface);
++                return client.error();
++            }),
++        Eq(no_error));
++}
++
++TEST_F(WaylandViewport, source_of_the_stored_size_of_a_turned_buffer_is_out_of_buffer)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const viewport = client.viewport_of(surface);
++                wl_surface_attach(surface, buffer, 0, 0);
++                wl_surface_set_buffer_transform(surface, WL_OUTPUT_TRANSFORM_90);
++                Client::set_source(viewport, 0, 0, 80, 40);
++                wl_surface_commit(surface);
++                return client.error();
++            }),
++        Eq(out_of_buffer));
++}
++
++TEST_F(WaylandViewport, a_cached_commit_is_applied_with_the_viewport_it_was_made_with)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const parent = wl_compositor_create_surface(client.compositor);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent);
++                wl_subsurface_set_sync(subsurface);
++                auto const viewport = client.viewport_of(surface);
++
++                // Committed, and cached for the parent's commit: the buffer as it is, all of it
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 80, 40);
++                wl_surface_commit(surface);
++
++                // For the next commit, which is not made: turned, and all of the turned surface
++                wl_surface_set_buffer_transform(surface, WL_OUTPUT_TRANSFORM_90);
++                Client::set_source(viewport, 0, 0, 40, 80);
++
++                wl_surface_commit(parent);
++                return client.error();
++            }),
++        Eq(no_error));
++}
++
++TEST_F(WaylandViewport, a_cached_commit_keeps_its_viewport_when_the_viewport_is_destroyed_after_it)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const parent = wl_compositor_create_surface(client.compositor);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent);
++                wl_subsurface_set_sync(subsurface);
++                auto const viewport = client.viewport_of(surface);
++
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 80, 40);
++                wl_surface_commit(surface);
++                Client::destroy(viewport);
++
++                wl_surface_commit(parent);
++                return client.error();
++            }),
++        Eq(no_error));
++}
++
++TEST_F(WaylandViewport, a_cached_commit_whose_viewport_is_gone_has_its_error_reported_on_the_surface)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const parent = wl_compositor_create_surface(client.compositor);
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const subsurface = wl_subcompositor_get_subsurface(client.subcompositor, surface, parent);
++                wl_subsurface_set_sync(subsurface);
++                auto const viewport = client.viewport_of(surface);
++
++                // Committed with a source the buffer does not hold, and cached...
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 40, 80);
++                wl_surface_commit(surface);
++                // ...and the viewport destroyed before the parent's commit applies it
++                Client::destroy(viewport);
++
++                wl_surface_commit(parent);
++                return client.error();
++            }),
++        Eq(std::optional<std::string>{"wl_surface error 2"}));
++}
++
++TEST_F(WaylandViewport, a_surface_without_a_buffer_has_nothing_to_check_a_source_against)
++{
++    EXPECT_THAT(
++        as_client([](Client& client, wl_buffer* buffer)
++            {
++                auto const surface = wl_compositor_create_surface(client.compositor);
++                auto const viewport = client.viewport_of(surface);
++                wl_surface_attach(surface, buffer, 0, 0);
++                Client::set_source(viewport, 0, 0, 80, 40);
++                wl_surface_commit(surface);
++                if (auto const error = client.error())
++                    return error;
++
++                // The buffer is taken away...
++                wl_surface_attach(surface, nullptr, 0, 0);
++                wl_surface_commit(surface);
++                if (auto const error = client.error())
++                    return error;
++
++                // ...and a source that it would not hold is set for the next one
++                Client::set_source(viewport, 0, 0, 200, 200);
++                wl_surface_commit(surface);
++                return client.error();
++            }),
++        Eq(no_error));
++}
+diff --git a/tests/unit-tests/frontend_wayland/CMakeLists.txt b/tests/unit-tests/frontend_wayland/CMakeLists.txt
+index 8a795eace7..89330cc576 100644
+--- a/tests/unit-tests/frontend_wayland/CMakeLists.txt
++++ b/tests/unit-tests/frontend_wayland/CMakeLists.txt
+@@ -9,6 +9,7 @@ list(
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_keyboard_state_tracker.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_recent_tokens.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/test_client_gpu_wait.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/test_wp_viewporter.cpp
+ )
+ 
+ set(UNIT_TEST_SOURCES ${UNIT_TEST_SOURCES} PARENT_SCOPE)
+diff --git a/tests/unit-tests/frontend_wayland/test_wp_viewporter.cpp b/tests/unit-tests/frontend_wayland/test_wp_viewporter.cpp
+new file mode 100644
+index 0000000000..6bd59057aa
+--- /dev/null
++++ b/tests/unit-tests/frontend_wayland/test_wp_viewporter.cpp
+@@ -0,0 +1,260 @@
++/*
++ * Copyright (C) 2026 lexia lim
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3,
++ * as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "src/server/frontend_wayland/wp_viewporter.h"
++#include "src/server/frontend_wayland/output_manager.h"
++
++#include <mir/wayland/protocol_error.h>
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include <ostream>
++
++using namespace testing;
++namespace mf = mir::frontend;
++namespace mw = mir::wayland;
++namespace geom = mir::geometry;
++
++namespace
++{
++// The smallest step of a wl_fixed_t
++double const fixed_step = 1.0 / 256;
++
++geom::Size const buffer_size{40, 30};
++
++struct TransformCase
++{
++    // wl_output.transform, as wl_surface.set_buffer_transform takes it
++    int32_t transform;
++    char const* name;
++    // buffer_size as a surface with that transform shows it
++    geom::Size surface_size;
++    // Where the part {2, 3}, {10, 5} of that surface is in the buffer
++    geom::RectangleD part_in_buffer;
++};
++
++void PrintTo(TransformCase const& c, std::ostream* os)
++{
++    *os << c.name;
++}
++
++struct Transform
++{
++    MirOrientation orientation;
++    MirMirrorMode mirror_mode;
++};
++
++auto transform_of(TransformCase const& c) -> Transform
++{
++    auto const [orientation, mirror_mode] = mf::OutputManager::from_output_transform(c.transform);
++    return {orientation, mirror_mode};
++}
++
++auto resolve(
++    TransformCase const& c,
++    std::optional<geom::RectangleD> const& source,
++    std::optional<geom::Size> const& destination,
++    int32_t scale = 1) -> std::pair<geom::RectangleD, geom::Size>
++{
++    auto const transform = transform_of(c);
++    return mf::resolve_viewport(
++        nullptr, source, destination, scale, buffer_size, transform.orientation, transform.mirror_mode);
++}
++
++auto error_code_of(std::function<void()> const& resolving) -> std::optional<uint32_t>
++{
++    try
++    {
++        resolving();
++    }
++    catch (mw::ProtocolError const& error)
++    {
++        return error.code();
++    }
++    return std::nullopt;
++}
++
++MATCHER_P(IsRect, expected, "")
++{
++    return
++        Matches(DoubleEq(expected.left().as_value()))(arg.left().as_value()) &&
++        Matches(DoubleEq(expected.top().as_value()))(arg.top().as_value()) &&
++        Matches(DoubleEq(expected.size.width.as_value()))(arg.size.width.as_value()) &&
++        Matches(DoubleEq(expected.size.height.as_value()))(arg.size.height.as_value());
++}
++
++geom::RectangleD const whole_buffer{{0, 0}, geom::SizeD{buffer_size}};
++
++class ViewportWithBufferTransform : public TestWithParam<TransformCase>
++{
++};
++}
++
++TEST_P(ViewportWithBufferTransform, without_viewport_the_surface_is_the_transformed_buffer)
++{
++    auto const [source, size] = resolve(GetParam(), std::nullopt, std::nullopt);
++
++    EXPECT_THAT(source, IsRect(whole_buffer));
++    EXPECT_THAT(size, Eq(GetParam().surface_size));
++}
++
++TEST_P(ViewportWithBufferTransform, without_viewport_the_surface_is_divided_by_the_scale)
++{
++    auto const [source, size] = resolve(GetParam(), std::nullopt, std::nullopt, 2);
++
++    EXPECT_THAT(source, IsRect(whole_buffer));
++    EXPECT_THAT(size, Eq(GetParam().surface_size / 2));
++}
++
++TEST_P(ViewportWithBufferTransform, destination_alone_sets_the_size_and_keeps_the_whole_buffer)
++{
++    auto const [source, size] = resolve(GetParam(), std::nullopt, geom::Size{7, 9});
++
++    EXPECT_THAT(source, IsRect(whole_buffer));
++    EXPECT_THAT(size, Eq(geom::Size{7, 9}));
++}
++
++TEST_P(ViewportWithBufferTransform, source_of_the_whole_surface_is_the_whole_buffer)
++{
++    auto const surface = GetParam().surface_size;
++    auto const [source, size] = resolve(GetParam(), geom::RectangleD{{0, 0}, geom::SizeD{surface}}, std::nullopt);
++
++    EXPECT_THAT(source, IsRect(whole_buffer));
++    EXPECT_THAT(size, Eq(surface));
++}
++
++TEST_P(ViewportWithBufferTransform, source_of_the_whole_surface_is_the_whole_buffer_at_scale_2)
++{
++    geom::SizeD const surface{
++        GetParam().surface_size.width.as_int() / 2.0,
++        GetParam().surface_size.height.as_int() / 2.0};
++    auto const [source, size] = resolve(GetParam(), geom::RectangleD{{0, 0}, surface}, geom::Size{11, 13}, 2);
++
++    EXPECT_THAT(source, IsRect(whole_buffer));
++    EXPECT_THAT(size, Eq(geom::Size{11, 13}));
++}
++
++TEST_P(ViewportWithBufferTransform, source_is_mapped_into_the_buffer)
++{
++    auto const [source, size] = resolve(GetParam(), geom::RectangleD{{2, 3}, {10, 5}}, std::nullopt);
++
++    EXPECT_THAT(source, IsRect(GetParam().part_in_buffer));
++    EXPECT_THAT(size, Eq(geom::Size{10, 5}));
++}
++
++TEST_P(ViewportWithBufferTransform, source_is_scaled_before_it_is_mapped_into_the_buffer)
++{
++    auto const [source, size] = resolve(GetParam(), geom::RectangleD{{1, 1.5}, {5, 2.5}}, geom::Size{20, 10}, 2);
++
++    EXPECT_THAT(source, IsRect(GetParam().part_in_buffer));
++    EXPECT_THAT(size, Eq(geom::Size{20, 10}));
++}
++
++TEST_P(ViewportWithBufferTransform, sources_touching_the_edges_of_the_surface_are_accepted)
++{
++    double const width = GetParam().surface_size.width.as_int();
++    double const height = GetParam().surface_size.height.as_int();
++
++    for (auto const& source : {
++        geom::RectangleD{{0, 0}, {width, 1}},                          // top edge, full width
++        geom::RectangleD{{0, height - 1}, {width, 1}},                 // bottom edge
++        geom::RectangleD{{0, 0}, {1, height}},                         // left edge, full height
++        geom::RectangleD{{width - 1, 0}, {1, height}},                 // right edge
++        geom::RectangleD{{width - fixed_step, height - fixed_step}, {fixed_step, fixed_step}}})
++    {
++        EXPECT_THAT(
++            error_code_of([&] { resolve(GetParam(), source, geom::Size{4, 4}); }),
++            Eq(std::nullopt))
++            << "source " << source;
++    }
++}
++
++TEST_P(ViewportWithBufferTransform, sources_reaching_outside_the_surface_are_out_of_buffer)
++{
++    double const width = GetParam().surface_size.width.as_int();
++    double const height = GetParam().surface_size.height.as_int();
++
++    for (auto const& source : {
++        geom::RectangleD{{0, 0}, {width + fixed_step, height}},        // past the right edge
++        geom::RectangleD{{0, 0}, {width, height + fixed_step}},        // past the bottom edge
++        geom::RectangleD{{fixed_step, 0}, {width, height}},
++        geom::RectangleD{{0, fixed_step}, {width, height}},
++        geom::RectangleD{{width, 0}, {1, 1}},
++        geom::RectangleD{{0, height}, {1, 1}},
++        // A square of the longer side
++        geom::RectangleD{{0, 0}, {std::max(width, height), std::max(width, height)}}})
++    {
++        EXPECT_THAT(
++            error_code_of([&] { resolve(GetParam(), source, geom::Size{4, 4}); }),
++            Eq(std::make_optional<uint32_t>(mw::Viewport::Error::out_of_buffer)))
++            << "source " << source;
++    }
++}
++
++TEST_P(ViewportWithBufferTransform, source_of_fractional_size_without_destination_is_bad_size)
++{
++    EXPECT_THAT(
++        error_code_of([&] { resolve(GetParam(), geom::RectangleD{{0, 0}, {5.5, 5}}, std::nullopt); }),
++        Eq(std::make_optional<uint32_t>(mw::Viewport::Error::bad_size)));
++    EXPECT_THAT(
++        error_code_of([&] { resolve(GetParam(), geom::RectangleD{{0, 0}, {5, 5.5}}, std::nullopt); }),
++        Eq(std::make_optional<uint32_t>(mw::Viewport::Error::bad_size)));
++    EXPECT_THAT(
++        error_code_of([&] { resolve(GetParam(), geom::RectangleD{{0, 0}, {5.5, 5.5}}, geom::Size{5, 5}); }),
++        Eq(std::nullopt));
++}
++
++INSTANTIATE_TEST_SUITE_P(
++    AllBufferTransforms,
++    ViewportWithBufferTransform,
++    Values(
++        TransformCase{mw::Output::Transform::normal,      "normal",      {40, 30}, {{2, 3},   {10, 5}}},
++        TransformCase{mw::Output::Transform::_90,         "90",          {30, 40}, {{3, 18},  {5, 10}}},
++        TransformCase{mw::Output::Transform::_180,        "180",         {40, 30}, {{28, 22}, {10, 5}}},
++        TransformCase{mw::Output::Transform::_270,        "270",         {30, 40}, {{32, 2},  {5, 10}}},
++        TransformCase{mw::Output::Transform::flipped,     "flipped",     {40, 30}, {{28, 3},  {10, 5}}},
++        TransformCase{mw::Output::Transform::flipped_90,  "flipped_90",  {30, 40}, {{3, 2},   {5, 10}}},
++        TransformCase{mw::Output::Transform::flipped_180, "flipped_180", {40, 30}, {{2, 22},  {10, 5}}},
++        TransformCase{mw::Output::Transform::flipped_270, "flipped_270", {30, 40}, {{32, 18}, {5, 10}}}),
++    [](TestParamInfo<TransformCase> const& info) { return std::string{"transform_"} + info.param.name; });
++
++TEST(ViewportWithMirrorMode, vertical_mirroring_is_horizontal_mirroring_turned_half_way_round)
++{
++    geom::RectangleD const part{{2, 3}, {10, 5}};
++
++    for (auto const orientation :
++        {mir_orientation_normal, mir_orientation_left, mir_orientation_inverted, mir_orientation_right})
++    {
++        auto const opposite = static_cast<MirOrientation>((orientation + 180) % 360);
++
++        auto const vertical = mf::resolve_viewport(
++            nullptr, part, std::nullopt, 1, buffer_size, orientation, mir_mirror_mode_vertical);
++        auto const horizontal = mf::resolve_viewport(
++            nullptr, part, std::nullopt, 1, buffer_size, opposite, mir_mirror_mode_horizontal);
++
++        EXPECT_THAT(vertical.first, IsRect(horizontal.first)) << "orientation " << orientation;
++        EXPECT_THAT(vertical.second, Eq(horizontal.second));
++    }
++}
++
++TEST(TransformedBufferSize, quarter_turns_swap_width_and_height)
++{
++    EXPECT_THAT(mf::transformed_buffer_size({40, 30}, mir_orientation_normal), Eq(geom::Size{40, 30}));
++    EXPECT_THAT(mf::transformed_buffer_size({40, 30}, mir_orientation_left), Eq(geom::Size{30, 40}));
++    EXPECT_THAT(mf::transformed_buffer_size({40, 30}, mir_orientation_inverted), Eq(geom::Size{40, 30}));
++    EXPECT_THAT(mf::transformed_buffer_size({40, 30}, mir_orientation_right), Eq(geom::Size{30, 40}));
++}
+diff --git a/tests/unit-tests/gl/test_tessellation_helpers.cpp b/tests/unit-tests/gl/test_tessellation_helpers.cpp
+index 755ee11b9e..67cb9de366 100644
+--- a/tests/unit-tests/gl/test_tessellation_helpers.cpp
++++ b/tests/unit-tests/gl/test_tessellation_helpers.cpp
+@@ -152,3 +152,111 @@ TEST_F(Tessellation, tex_coords_0_or_1_when_transformed)
+     mgl::Primitive const primitive = mgl::tessellate_renderable_into_rectangle(renderable, {x, y});
+     expect_tex_coords_1_or_0(primitive);
+ }
++
++namespace
++{
++struct TexCoord
++{
++    float u, v;
++
++    auto operator==(TexCoord const&) const -> bool = default;
++};
++
++auto operator<<(std::ostream& os, TexCoord const& coord) -> std::ostream&
++{
++    return os << "{ u=" << coord.u << ", v=" << coord.v << " }";
++}
++
++struct TurnedBuffer
++{
++    char const* name;
++    MirOrientation orientation;
++    MirMirrorMode mirror_mode;
++    // The corner of the sampled part of the buffer drawn at each corner of the screen rectangle
++    TexCoord top_left, top_right, bottom_left, bottom_right;
++};
++
++void PrintTo(TurnedBuffer const& turned, std::ostream* os)
++{
++    *os << turned.name;
++}
++
++// The sampled part {1, 4}, {5, 10} of a 10x20 buffer
++TexCoord const part_top_left{0.1f, 0.2f};
++TexCoord const part_top_right{0.6f, 0.2f};
++TexCoord const part_bottom_left{0.1f, 0.7f};
++TexCoord const part_bottom_right{0.6f, 0.7f};
++
++class TessellationOfTurnedBuffer : public Tessellation, public WithParamInterface<TurnedBuffer>
++{
++public:
++    auto tex_coord_at(mgl::Primitive const& primitive, int x, int y) -> TexCoord
++    {
++        for (int i = 0; i < primitive.nvertices; i++)
++        {
++            if (primitive.vertices[i].position[0] == x && primitive.vertices[i].position[1] == y)
++            {
++                return {primitive.vertices[i].texcoord[0], primitive.vertices[i].texcoord[1]};
++            }
++        }
++        ADD_FAILURE() << "no vertex at " << x << ", " << y;
++        return {-1, -1};
++    }
++};
++}
++
++TEST_P(TessellationOfTurnedBuffer, each_screen_corner_samples_the_buffer_corner_shown_there)
++{
++    ON_CALL(renderable, src_bounds())
++        .WillByDefault(Return(geom::RectangleD{{1, 4}, {5, 10}}));
++    ON_CALL(renderable, orientation())
++        .WillByDefault(Return(GetParam().orientation));
++    ON_CALL(renderable, mirror_mode())
++        .WillByDefault(Return(GetParam().mirror_mode));
++
++    mgl::Primitive const primitive = mgl::tessellate_renderable_into_rectangle(renderable, {});
++
++    // The rectangle is the renderable's screen position, whatever the buffer's transform
++    EXPECT_THAT(bounding_box(primitive), Eq(BoundingBox::from(rect)));
++
++    auto const left = rect.left().as_int();
++    auto const right = rect.right().as_int();
++    auto const top = rect.top().as_int();
++    auto const bottom = rect.bottom().as_int();
++    EXPECT_THAT(tex_coord_at(primitive, left, top), Eq(GetParam().top_left));
++    EXPECT_THAT(tex_coord_at(primitive, right, top), Eq(GetParam().top_right));
++    EXPECT_THAT(tex_coord_at(primitive, left, bottom), Eq(GetParam().bottom_left));
++    EXPECT_THAT(tex_coord_at(primitive, right, bottom), Eq(GetParam().bottom_right));
++}
++
++/* The buffer transform is what the client did to its content: mirrored left to
++ * right (horizontal), then turned counter-clockwise. Turned by 90 degrees
++ * (mir_orientation_left), the top left of the content is at the bottom left of
++ * the buffer, and that is what the top left of the screen rectangle samples.
++ */
++INSTANTIATE_TEST_SUITE_P(
++    AllBufferTransforms,
++    TessellationOfTurnedBuffer,
++    Values(
++        TurnedBuffer{"normal", mir_orientation_normal, mir_mirror_mode_none,
++            part_top_left, part_top_right, part_bottom_left, part_bottom_right},
++        TurnedBuffer{"90", mir_orientation_left, mir_mirror_mode_none,
++            part_bottom_left, part_top_left, part_bottom_right, part_top_right},
++        TurnedBuffer{"180", mir_orientation_inverted, mir_mirror_mode_none,
++            part_bottom_right, part_bottom_left, part_top_right, part_top_left},
++        TurnedBuffer{"270", mir_orientation_right, mir_mirror_mode_none,
++            part_top_right, part_bottom_right, part_top_left, part_bottom_left},
++        TurnedBuffer{"flipped", mir_orientation_normal, mir_mirror_mode_horizontal,
++            part_top_right, part_top_left, part_bottom_right, part_bottom_left},
++        TurnedBuffer{"flipped_90", mir_orientation_left, mir_mirror_mode_horizontal,
++            part_top_left, part_bottom_left, part_top_right, part_bottom_right},
++        TurnedBuffer{"flipped_180", mir_orientation_inverted, mir_mirror_mode_horizontal,
++            part_bottom_left, part_bottom_right, part_top_left, part_top_right},
++        TurnedBuffer{"flipped_270", mir_orientation_right, mir_mirror_mode_horizontal,
++            part_bottom_right, part_top_right, part_bottom_left, part_top_left},
++        // Mirrored top to bottom is mirrored left to right and turned half way round
++        TurnedBuffer{"mirrored_vertically", mir_orientation_normal, mir_mirror_mode_vertical,
++            part_bottom_left, part_bottom_right, part_top_left, part_top_right},
++        TurnedBuffer{"mirrored_vertically_90", mir_orientation_left, mir_mirror_mode_vertical,
++            part_bottom_right, part_top_right, part_bottom_left, part_top_left}),
++    [](TestParamInfo<TurnedBuffer> const& info) { return std::string{"transform_"} + info.param.name; });
+diff --git a/tests/unit-tests/renderers/gl/test_gl_renderer.cpp b/tests/unit-tests/renderers/gl/test_gl_renderer.cpp
+index 70f4d8fd66..bed63ca454 100644
+--- a/tests/unit-tests/renderers/gl/test_gl_renderer.cpp
++++ b/tests/unit-tests/renderers/gl/test_gl_renderer.cpp
+@@ -238,53 +238,122 @@ TEST_F(GLRenderer, avoids_src_alpha_for_rgbx_blending)  // LP: #1423462
+     renderer.render(renderable_list);
+ }
+ 
+-TEST_F(GLRenderer, applies_inverse_orientation_matrix)
++namespace
+ {
+-    InSequence seq;
+-    EXPECT_CALL(mock_gl, glUniformMatrix4fv(_, _, _, _))
+-        .Times(2); // Display transform
+-    EXPECT_CALL(*renderable, orientation())
+-        .WillOnce(Return(mir_orientation_left));
+-    EXPECT_CALL(mock_gl, glUniformMatrix4fv(
+-        _, _, _, testing::Truly([](float const* ptr)
++auto is_matrix(glm::mat4 const& expected)
++{
++    return testing::Truly([expected](float const* ptr)
++    {
++        glm::mat4 mat;
++        for (size_t i = 0; i < 4; i++)
+         {
+-            glm::mat4 mat;
+-            for (size_t i = 0; i < 4; i++)
++            for (size_t j = 0; j < 4; j++)
+             {
+-                for (size_t j = 0; j < 4; j++)
+-                {
+-                    mat[i][j] = ptr[i * 4 + j];
+-                }
++                mat[i][j] = ptr[i * 4 + j];
+             }
+-            return mat * glm::mat4(mir::graphics::transformation(mir_orientation_left)) == glm::mat4(1.f);
+-        }))).Times(1);
++        }
++        return mat == expected;
++    });
++}
++
++struct SampledRows
++{
++    MirOrientation orientation;
++    MirMirrorMode mirror_mode;
++};
++
++class GLRendererTopRowFirst : public GLRenderer, public testing::WithParamInterface<SampledRows>
++{
++public:
++    // The texture coordinates the renderer draws the renderable's rectangle with
++    auto drawn_tex_coords(mrg::Renderer& renderer, mir::graphics::gl::Texture::Layout layout)
++        -> std::vector<std::array<GLfloat, 2>>
++    {
++        EXPECT_CALL(*mock_buffer, layout())
++            .WillRepeatedly(Return(layout));
++        EXPECT_CALL(mock_gl, glVertexAttribPointer(_, 2, GL_FLOAT, _, _, _))
++            .WillRepeatedly(testing::Invoke(
++                [this](GLuint, GLint, GLenum, GLboolean, GLsizei stride, void const* pointer)
++                {
++                    coords.clear();
++                    for (int i = 0; i < 4; ++i)
++                    {
++                        auto const coord = reinterpret_cast<GLfloat const*>(
++                            static_cast<char const*>(pointer) + i * stride);
++                        coords.push_back({coord[0], coord[1]});
++                    }
++                }));
++
++        renderer.render(renderable_list);
++        return coords;
++    }
++
++    std::vector<std::array<GLfloat, 2>> coords;
++};
++}
++
++TEST_P(GLRendererTopRowFirst, samples_every_row_at_its_opposite_and_leaves_the_rectangle_as_it_is)
++{
++    // The top quarter of the buffer's rows, and its left third
++    EXPECT_CALL(*renderable, src_bounds())
++        .WillRepeatedly(Return(mir::geometry::RectangleD{{0, 0}, {41, 114}}));
++    EXPECT_CALL(*renderable, orientation())
++        .WillRepeatedly(Return(GetParam().orientation));
++    EXPECT_CALL(*renderable, mirror_mode())
++        .WillRepeatedly(Return(GetParam().mirror_mode));
++    // The rectangle is not mirrored, whatever the layout
++    auto mirrored_rows = trans;
++    mirrored_rows *= glm::mat4{1, 0, 0, 0,  0, -1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
++    auto mirrored_columns = trans;
++    mirrored_columns *= glm::mat4{-1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
++    EXPECT_CALL(mock_gl, glUniformMatrix4fv(_, _, _, testing::AnyOf(is_matrix(mirrored_rows), is_matrix(mirrored_columns))))
++        .Times(0);
+ 
+     mrg::Renderer renderer(gl_platform, make_output_surface());
+-    renderer.render(renderable_list);
++    auto const as_gl = drawn_tex_coords(renderer, mir::graphics::gl::Texture::Layout::GL);
++    auto const top_row_first = drawn_tex_coords(renderer, mir::graphics::gl::Texture::Layout::TopRowFirst);
++
++    ASSERT_THAT(as_gl.size(), testing::Eq(4u));
++    ASSERT_THAT(top_row_first.size(), testing::Eq(4u));
++    for (size_t i = 0; i < 4; ++i)
++    {
++        // Each corner of the rectangle samples the same column...
++        EXPECT_THAT(top_row_first[i][0], testing::FloatEq(as_gl[i][0])) << "vertex " << i;
++        // ...of the opposite row: rows 0 to 0.25 of one are rows 1 to 0.75 of the other
++        EXPECT_THAT(top_row_first[i][1], testing::FloatEq(1.0f - as_gl[i][1])) << "vertex " << i;
++        EXPECT_THAT(as_gl[i][1], testing::AnyOf(testing::FloatEq(0.0f), testing::FloatEq(0.25f))) << "vertex " << i;
++    }
+ }
+ 
+-TEST_F(GLRenderer, applies_mirror_mode)
++INSTANTIATE_TEST_SUITE_P(
++    AllBufferTransforms,
++    GLRendererTopRowFirst,
++    testing::Values(
++        SampledRows{mir_orientation_normal, mir_mirror_mode_none},
++        SampledRows{mir_orientation_left, mir_mirror_mode_none},
++        SampledRows{mir_orientation_inverted, mir_mirror_mode_none},
++        SampledRows{mir_orientation_right, mir_mirror_mode_none},
++        SampledRows{mir_orientation_normal, mir_mirror_mode_horizontal},
++        SampledRows{mir_orientation_left, mir_mirror_mode_horizontal},
++        SampledRows{mir_orientation_inverted, mir_mirror_mode_horizontal},
++        SampledRows{mir_orientation_right, mir_mirror_mode_horizontal}));
++
++TEST_F(GLRenderer, draws_a_turned_and_mirrored_buffer_in_the_rectangle_as_it_is)
+ {
++    // The texture coordinates undo the buffer's transform (tessellation
++    // helpers): the rectangle is neither turned nor mirrored
++    EXPECT_CALL(*renderable, orientation())
++        .WillRepeatedly(Return(mir_orientation_left));
++    EXPECT_CALL(*renderable, mirror_mode())
++        .WillRepeatedly(Return(mir_mirror_mode_horizontal));
++
+     InSequence seq;
+     EXPECT_CALL(mock_gl, glUniformMatrix4fv(_, _, _, _))
+-        .Times(3); // Display transform + orientation transform
+-    EXPECT_CALL(*renderable, mirror_mode())
+-        .WillOnce(Return(mir_mirror_mode_vertical));
+-    EXPECT_CALL(mock_gl, glUniformMatrix4fv(
+-        _, _, _, testing::Truly([](float const* ptr)
+-        {
+-            glm::mat4 mat;
+-            for (size_t i = 0; i < 4; i++)
+-            {
+-                for (size_t j = 0; j < 4; j++)
+-                {
+-                    mat[i][j] = ptr[i * 4 + j];
+-                }
+-            }
+-            glm::mat4 expected(1.f);
+-            expected[1][1] = -1;
+-            return mat == expected;
+-        }))).Times(1);
++        .Times(2); // Display transform
++    EXPECT_CALL(mock_gl, glUniformMatrix4fv(_, _, _, is_matrix(glm::mat4(1.f))))
++        .Times(1); // Orientation transform
++    EXPECT_CALL(mock_gl, glUniformMatrix4fv(_, _, _, is_matrix(trans)))
++        .Times(1); // The renderable's own transformation
+ 
+     mrg::Renderer renderer(gl_platform, make_output_surface());
+     renderer.render(renderable_list);
+diff --git a/tests/unit-tests/scene/test_basic_surface.cpp b/tests/unit-tests/scene/test_basic_surface.cpp
+index 50669b82c0..927cde76cb 100644
+--- a/tests/unit-tests/scene/test_basic_surface.cpp
++++ b/tests/unit-tests/scene/test_basic_surface.cpp
+@@ -1686,20 +1686,47 @@ TEST_F(BasicSurfaceTest, buffer_can_be_submitted_to_set_stream_after_surface_des
+     callback({10, 10});
+ }
+ 
+-TEST_F(BasicSurfaceTest, setting_orientation_results_in_renderable_with_same_orientation)
++TEST_F(BasicSurfaceTest, renderable_has_the_orientation_of_its_stream_submission)
+ {
+     using namespace testing;
+-    surface.set_orientation(mir_orientation_inverted);
++    ON_CALL(*mock_buffer_stream->submission, orientation())
++        .WillByDefault(Return(mir_orientation_inverted));
+     auto renderables = surface.generate_renderables(this);
+     EXPECT_THAT(renderables.size(), Eq(1));
+     EXPECT_THAT(renderables[0]->orientation(), mir_orientation_inverted);
+ }
+ 
+-TEST_F(BasicSurfaceTest, setting_mirror_mode_results_in_renderable_with_same_mirror_mode)
++TEST_F(BasicSurfaceTest, renderable_has_the_mirror_mode_of_its_stream_submission)
+ {
+     using namespace testing;
+-    surface.set_mirror_mode(mir_mirror_mode_horizontal);
++    ON_CALL(*mock_buffer_stream->submission, mirror_mode())
++        .WillByDefault(Return(mir_mirror_mode_horizontal));
+     auto renderables = surface.generate_renderables(this);
+     EXPECT_THAT(renderables.size(), Eq(1));
+     EXPECT_THAT(renderables[0]->mirror_mode(), mir_mirror_mode_horizontal);
+ }
++
++TEST_F(BasicSurfaceTest, renderables_of_two_streams_each_have_their_own_orientation)
++{
++    using namespace testing;
++    auto const turned_stream = std::make_shared<NiceMock<mtd::MockBufferStream>>();
++    ON_CALL(*turned_stream->submission, orientation())
++        .WillByDefault(Return(mir_orientation_right));
++    surface.set_streams({{mock_buffer_stream, {0, 0}}, {turned_stream, {0, 0}}});
++
++    auto renderables = surface.generate_renderables(this);
++    ASSERT_THAT(renderables.size(), Eq(2));
++    EXPECT_THAT(renderables[0]->orientation(), mir_orientation_normal);
++    EXPECT_THAT(renderables[1]->orientation(), mir_orientation_right);
++}
++
++TEST_F(BasicSurfaceTest, orientation_of_the_surface_is_not_that_of_its_buffers)
++{
++    using namespace testing;
++    surface.set_orientation(mir_orientation_inverted);
++    surface.set_mirror_mode(mir_mirror_mode_horizontal);
++    auto renderables = surface.generate_renderables(this);
++    EXPECT_THAT(renderables.size(), Eq(1));
++    EXPECT_THAT(renderables[0]->orientation(), mir_orientation_normal);
++    EXPECT_THAT(renderables[0]->mirror_mode(), mir_mirror_mode_none);
++}
