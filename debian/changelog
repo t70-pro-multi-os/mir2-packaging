@@ -1,3 +1,10 @@
+mir (2.28.0-2ubports1+t70pro16) resolute; urgency=medium
+
+  * debian/patches/4021: Require successful protected buffer conversion
+    before committing a frame to the atomic KMS underlay.
+
+ -- lexia lim <limlexia@gmail.com>  Sun, 06 Dec 2026 13:03:05 +0900
+
 mir (2.28.0-2ubports1+t70pro15) resolute; urgency=medium
 
   * Merge upstream main fb986cd80b9a.

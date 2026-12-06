@@ -42,3 +42,4 @@
 4017_wayland-buffer-transform-belongs-to-its-surface-undone-when-drawn.patch
 4018_wayland-protocol-error-that-ends-a-client-is-logged.patch
 4020_wayland-apply-the-latest-surface-state-and-preserve-error-counts.patch
+4021_atomic-kms-check-protected-buffer-fence-status.patch
