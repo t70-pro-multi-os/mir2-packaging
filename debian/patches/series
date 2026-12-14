@@ -43,3 +43,7 @@
 4018_wayland-protocol-error-that-ends-a-client-is-logged.patch
 4020_wayland-apply-the-latest-surface-state-and-preserve-error-counts.patch
 4021_atomic-kms-check-protected-buffer-fence-status.patch
+4022_atomic-kms-retain-the-active-framebuffer.patch
+4023_atomic-kms-retire-discarded-conversions-after-completion.patch
+4024_atomic-kms-prewarm-protected-buffer-converter.patch
+4025_evdev-reacquire-console-released-devices.patch
